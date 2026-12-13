@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json
 # Rendered by packaging/winget/render-manifests.sh for microsoft/winget-pkgs.
 PackageIdentifier: cloudchristoph.az-firewall-watch
 PackageVersion: "@VERSION@"
@@ -6,6 +6,7 @@ PackageLocale: en-US
 Publisher: CloudChristoph
 PublisherUrl: https://github.com/cloudchristoph
 PublisherSupportUrl: https://github.com/cloudchristoph/az-firewall-watch/issues
+PrivacyUrl: https://github.com/cloudchristoph/az-firewall-watch/blob/main/docs/code-signing.md#privacy
 PackageName: Azure Firewall Watch
 PackageUrl: https://github.com/cloudchristoph/az-firewall-watch
 License: MIT
@@ -27,4 +28,4 @@ Tags:
   - tui
 ReleaseNotesUrl: https://github.com/cloudchristoph/az-firewall-watch/releases/tag/v@VERSION@
 ManifestType: defaultLocale
-ManifestVersion: 1.10.0
+ManifestVersion: 1.12.0

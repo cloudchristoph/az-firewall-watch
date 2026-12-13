@@ -228,3 +228,33 @@ def test_cache_path_falls_back_when_cache_dir_unwritable(monkeypatch, tmp_path):
     monkeypatch.setattr(cache, "user_cache_dir", _unwritable)
     monkeypatch.setattr(cache, "BASE_DIR", tmp_path)
     assert cache.cache_path() == tmp_path / ".azfw-cache.json"
+
+
+def test_find_firewall_for_hub_matches_exact_newest_and_stale_entries(cache_file):
+    from viewer.azure_resources import DiagnosticSetting
+
+    fw_old = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/azureFirewalls/fw-old"
+    fw_new = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/azureFirewalls/fw-new"
+    fw_ns_only = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/azureFirewalls/fw-ns"
+
+    snap_old = _snapshot()
+    snap_old.fetched_at = 100.0  # stale, still usable to find the firewall ID
+    snap_old.diagnostics = [DiagnosticSetting(name="d", event_hub="lab-ns/firewall-logs")]
+    cache.save(fw_old, snap_old)
+
+    snap_new = _snapshot()
+    snap_new.fetched_at = 500.0
+    snap_new.diagnostics = [DiagnosticSetting(name="d", event_hub="LAB-NS/FIREWALL-LOGS")]
+    cache.save(fw_new, snap_new)
+
+    snap_ns = _snapshot()
+    snap_ns.fetched_at = 999.0
+    snap_ns.diagnostics = [DiagnosticSetting(name="d", event_hub="lab-ns/")]
+    cache.save(fw_ns_only, snap_ns)
+
+    # Exact namespace/hub match wins over newer namespace-only entry; newest exact wins.
+    assert cache.find_firewall_for_hub("lab-ns.servicebus.windows.net", "firewall-logs") == fw_new
+    # Namespace-only fallback works when no exact hub name matches.
+    assert cache.find_firewall_for_hub("lab-ns.servicebus.windows.net", "other-hub") == fw_ns_only
+    # Unrelated namespace returns None.
+    assert cache.find_firewall_for_hub("other-ns.servicebus.windows.net", "firewall-logs") is None

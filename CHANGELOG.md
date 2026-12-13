@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Non-blocking waiting state & proactive policy context:** the connecting modal now closes as soon as the Event Hub connection is established, showing an inline *Connected — waiting for first event* banner inside the Logs tab instead of blocking the UI. With policy context enabled, the viewer resolves the firewall proactively (optional `FIREWALL_RESOURCE_ID`, local cache match by `namespace/hub`, or ARM Resource Graph fallback) so Firewall, Policy and IP Groups tabs are usable immediately — including for stopped/deallocated firewalls, which the waiting banner calls out directly.
 - **Setup wizard**
   - **Streamlined Event Hub deployment:** discovers firewalls across all subscriptions in one pass (auto-selecting when only one exists), offers a direct connection if the firewall already streams to an Event Hub, and replaces the multi-step naming/auth/context/summary sequence with one configure & review screen plus an optional *Customize names…* modal.
   - **Faster discovery & filtering:** queries Azure Resource Graph first with a parallel Azure CLI fallback, adds live filter boxes and `Enter` selection to hub and firewall lists, and combines authentication and policy context into one *Connection options* dialog (automatically disabling SAS when `disableLocalAuth` is set).

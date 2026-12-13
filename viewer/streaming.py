@@ -418,12 +418,18 @@ async def run_stream(app: FirewallLogApp) -> None:
                 attempt = 0  # reset backoff counter after a successful connect
                 connected_once = True
                 if _splash_shown:
-                    _dialog.show_waiting()
-                status.eh_state, status.eh_detail, status.eh_error = "connected", "", ""
-                app.sub_title = "Live Log Monitor  |  connected"
+                    _splash_shown = False
+                    await _remove_splash(app)
+                if app._received_real_event:
+                    status.eh_state, status.eh_detail, status.eh_error = "connected", "", ""
+                else:
+                    status.eh_state, status.eh_detail, status.eh_error = "connected", "waiting for events", ""
+                    app.show_waiting_banner(namespace, hub)
+                if not app._fw_name_set:
+                    app.sub_title = "Live Log Monitor  |  connected"
+                app.request_proactive_firewall_load(namespace, hub)
 
                 async def on_event(_partition_ctx, event) -> None:
-                    nonlocal _splash_shown
                     if event is None or app._paused or not app.is_running:
                         return
                     try:
@@ -443,16 +449,16 @@ async def run_stream(app: FirewallLogApp) -> None:
                         if not isinstance(rec, dict):
                             app._skip_pending += 1
                             continue
-                        if not app._fw_name_set:
-                            rid: str = rec.get("resourceId", "")
-                            # Only a well-formed firewall id may reach ARM, never a URL.
-                            if is_firewall_resource_id(rid):
+                        rid: str = rec.get("resourceId", "")
+                        # Only a well-formed firewall id may reach ARM, never a URL.
+                        if is_firewall_resource_id(rid):
+                            if not app._fw_name_set:
                                 # Diagnostic resourceIds are upper-cased by Azure; the
                                 # real name is lost. Lower-case is right for the usual
                                 # kebab-case firewall names.
                                 app.sub_title = rid.split("/")[-1].lower()
                                 app._fw_name_set = True
-                                app.request_mgmt_load(rid)
+                            app.request_mgmt_load(rid, from_event=True)
                         try:
                             row = parse_record(rec)
                         except Exception:  # odd field types in a forged record
@@ -465,9 +471,10 @@ async def run_stream(app: FirewallLogApp) -> None:
                         else:
                             app._pending.append(row)
                             has_real = True
-                    if has_real and _splash_shown:
-                        _splash_shown = False
-                        await _remove_splash(app)
+                    if has_real:
+                        app.hide_waiting_banner(received_event=True)
+                        if status.eh_state == "connected" and status.eh_detail == "waiting for events":
+                            status.eh_detail = ""
 
                 await _receive_with_access_check(
                     client, on_event, position,
@@ -479,6 +486,7 @@ async def run_stream(app: FirewallLogApp) -> None:
                 if _splash_shown:
                     _splash_shown = False
                     await _remove_splash(app)
+                app.hide_waiting_banner()
                 status.eh_state, status.eh_detail = "stopped", ""
             return
 
@@ -544,4 +552,5 @@ async def run_stream(app: FirewallLogApp) -> None:
         if _splash_shown:
             _splash_shown = False
             await _remove_splash(app)
+        app.hide_waiting_banner()
         await app.push_screen(ErrorDialog(_safe_error_text(last_exc), hint))

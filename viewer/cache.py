@@ -10,6 +10,7 @@ from typing import Any
 
 from platformdirs import user_cache_dir
 
+from .arm import is_firewall_resource_id
 from .azure_resources import (
     DiagnosticSetting,
     FirewallInfo,
@@ -117,6 +118,54 @@ def load(firewall_id: str) -> CachedSnapshot | None:
     except (TypeError, KeyError, ValueError):
         # malformed or older entry (e.g. non-numeric priority) → treat as a miss
         return None
+
+
+def find_firewall_for_hub(namespace: str, hub: str) -> str | None:
+    """Return the most recently cached firewall ID that streams to *namespace*/*hub*.
+
+    Matches against the ``diagnostics[].event_hub`` field already stored in
+    ``cache.json`` (``"<ns_short>/<hub>"``), including stale entries so a
+    quiet or stopped firewall can still be refreshed from ARM before any
+    Event Hub record arrives. Exact namespace+hub matches win over a
+    namespace-only setting (``"<ns_short>/"``).
+    """
+    ns_short = namespace.split(".", 1)[0].strip().lower()
+    hub_lower = hub.strip().lower()
+    if not ns_short or not hub_lower:
+        return None
+    path = cache_path()
+    if not path.exists():
+        return None
+    data = _read_store(path)
+    if data is None:
+        return None
+
+    exact_target = f"{ns_short}/{hub_lower}"
+    ns_only_target = f"{ns_short}/"
+    best_exact: tuple[float, str] | None = None
+    best_ns_only: tuple[float, str] | None = None
+
+    for fw_id, entry in data["entries"].items():
+        if not is_firewall_resource_id(fw_id) or not isinstance(entry, dict):
+            continue
+        try:
+            fetched_at = float(entry.get("fetched_at") or 0.0)
+        except (TypeError, ValueError):
+            fetched_at = 0.0
+        for diag in entry.get("diagnostics") or ():
+            if not isinstance(diag, dict):
+                continue
+            target = str(diag.get("event_hub") or "").strip().lower()
+            if target == exact_target:
+                if best_exact is None or fetched_at >= best_exact[0]:
+                    best_exact = (fetched_at, fw_id)
+            elif target == ns_only_target:
+                if best_ns_only is None or fetched_at >= best_ns_only[0]:
+                    best_ns_only = (fetched_at, fw_id)
+
+    if best_exact is not None:
+        return best_exact[1]
+    return best_ns_only[1] if best_ns_only is not None else None
 
 
 def save(firewall_id: str, snapshot: CachedSnapshot) -> None:

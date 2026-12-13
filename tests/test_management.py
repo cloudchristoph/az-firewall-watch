@@ -306,3 +306,45 @@ async def test_cancellation_drains_arm_children_before_closing_owned_credential(
         await task
     assert finished.is_set()
     assert FakeCredential.instances[0].closed
+
+
+async def test_discover_firewall_for_hub_matches_via_resource_graph(monkeypatch):
+    from viewer.azure_resources import DiagnosticSetting
+
+    fw_a = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/azureFirewalls/fw-a"
+    fw_b = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/azureFirewalls/fw-b"
+
+    class _FakeArm:
+        def __init__(self, _cred, _session):
+            pass
+
+        async def post(self, path, api_version, *, json_body, params=None):
+            assert path == "/providers/Microsoft.ResourceGraph/resources"
+            return {"data": [{"id": fw_a}, {"id": "https://evil.example/not-a-fw"}, {"id": fw_b}]}
+
+    async def _fake_diags(_arm, fid):
+        if fid == fw_a:
+            return [DiagnosticSetting(name="d1", event_hub="other-ns/logs")]
+        return [DiagnosticSetting(name="d2", event_hub="lab-ns/firewall-logs")]
+
+    monkeypatch.setattr(mgmt, "ArmClient", _FakeArm)
+    monkeypatch.setattr(mgmt, "fetch_diagnostic_settings", _fake_diags)
+    monkeypatch.setattr(mgmt.aiohttp, "ClientSession", FakeSession)
+
+    cred = FakeCredential()
+    found = await mgmt.discover_firewall_for_hub("lab-ns.servicebus.windows.net", "firewall-logs", credential=cred)
+    assert found == fw_b
+    assert not cred.closed
+
+
+async def test_discover_firewall_for_hub_returns_none_on_arm_error(monkeypatch):
+    class _FailingArm:
+        def __init__(self, _cred, _session):
+            pass
+
+        async def post(self, *_a, **_kw):
+            raise ArmError(403, "AuthorizationFailed", "denied")
+
+    monkeypatch.setattr(mgmt, "ArmClient", _FailingArm)
+    monkeypatch.setattr(mgmt.aiohttp, "ClientSession", FakeSession)
+    assert await mgmt.discover_firewall_for_hub("lab-ns.servicebus.windows.net", "firewall-logs", credential=FakeCredential()) is None

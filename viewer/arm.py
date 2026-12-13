@@ -184,6 +184,15 @@ class ArmClient:
             merged.update(params)
         return await self._request("GET", url, params=merged)
 
+    async def post(self, resource_id_or_path: str, api_version: str,
+                   *, json_body: dict, params: dict[str, str] | None = None) -> dict:
+        """POST to an ARM path (validated against the ARM host/root allowlist)."""
+        url = self._url(resource_id_or_path)
+        merged: dict[str, str] = {"api-version": api_version}
+        if params:
+            merged.update(params)
+        return await self._request("POST", url, params=merged, json_body=json_body)
+
     async def get_all(self, resource_id_or_path: str, api_version: str,
                       *, params: dict[str, str] | None = None) -> list[dict]:
         """Paginated GET returning the concatenated ``value`` arrays."""

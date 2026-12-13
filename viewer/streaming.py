@@ -458,7 +458,7 @@ async def run_stream(app: FirewallLogApp) -> None:
                                 # kebab-case firewall names.
                                 app.sub_title = rid.split("/")[-1].lower()
                                 app._fw_name_set = True
-                            app.request_mgmt_load(rid, from_event=True)
+                            app.request_mgmt_load(rid)
                         try:
                             row = parse_record(rec)
                         except Exception:  # odd field types in a forged record

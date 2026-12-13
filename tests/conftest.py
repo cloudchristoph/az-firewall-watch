@@ -71,6 +71,7 @@ def no_eventhub_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "EVENT_HUB_NAME",
         "EVENT_HUB_CONSUMER_GROUP",
         "EVENT_HUB_START_POSITION",
+        "FIREWALL_RESOURCE_ID",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -84,3 +85,5 @@ def no_management_plane(monkeypatch: pytest.MonkeyPatch) -> None:
         return None
 
     monkeypatch.setattr(app_module, "load_management_data", _none)
+    monkeypatch.setattr(app_module, "discover_firewall_for_hub", _none)
+    monkeypatch.setattr(app_module, "find_firewall_for_hub", lambda *_a, **_kw: None)

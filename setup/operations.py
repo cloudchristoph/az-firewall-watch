@@ -7,26 +7,79 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import secrets
 import subprocess
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from helpers import escape_rich_markup
 
-from .utils import az_async, cli_result_error, find_az
-
-# (sub_id, sub_name, resource_group, namespace, event_hub)
-HubItem = tuple[str, str, str, str, str]
+from .utils import az_async, cli_result_error, find_az, location_short
 
 # Structured log categories the viewer understands. Only these are enabled in
-# the diagnostic setting the wizard creates — the *Aggregation categories
+# the diagnostic setting the wizard creates: the *Aggregation categories
 # (Policy Analytics) and AZFWDnsAdditional would only add Event Hub volume.
-VIEWER_CATEGORIES: tuple[str, ...] = (
+# The two flow-log categories are verbose and only enabled on request.
+STANDARD_CATEGORIES: tuple[str, ...] = (
     "AZFWNetworkRule", "AZFWApplicationRule", "AZFWNatRule",
     "AZFWThreatIntel", "AZFWIdpsSignature", "AZFWDnsQuery",
-    "AZFWFqdnResolveFailure", "AZFWFlowTrace", "AZFWFatFlow",
+    "AZFWFqdnResolveFailure",
 )
+FLOW_LOG_CATEGORIES: tuple[str, ...] = (
+    "AZFWFlowTrace", "AZFWFatFlow",
+)
+VIEWER_CATEGORIES: tuple[str, ...] = STANDARD_CATEGORIES + FLOW_LOG_CATEGORIES
 Log = Callable[[Any], Any]
+
+_RESOURCE_GRAPH_URL = (
+    "https://management.azure.com/providers/Microsoft.ResourceGraph/resources"
+    "?api-version=2021-03-01"
+)
+_EVENT_HUB_NS_QUERY = (
+    "Resources | where type =~ 'microsoft.eventhub/namespaces' "
+    "| project name, rg=resourceGroup, subId=subscriptionId, "
+    "disableLocalAuth=properties.disableLocalAuth"
+)
+_FIREWALL_QUERY = (
+    "Resources | where type =~ 'microsoft.network/azurefirewalls' "
+    "| project id, name, rg=resourceGroup, location, subId=subscriptionId"
+)
+_SCAN_CONCURRENCY = 5
+
+_EH_AUTH_RULE_RE = re.compile(
+    r"/subscriptions/(?P<sub_id>[^/]+)/resourceGroups/(?P<rg>[^/]+)"
+    r"/providers/Microsoft\.EventHub/namespaces/(?P<ns>[^/]+)/",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class DiscoveredHub:
+    sub_id: str
+    sub_name: str
+    rg: str
+    namespace: str
+    event_hub: str
+    disable_local_auth: bool = False
+
+
+@dataclass(frozen=True)
+class ExistingEventHubDiag:
+    setting_name: str
+    sub_id: str
+    rg: str
+    namespace: str
+    event_hub: str
+
+
+@dataclass(frozen=True)
+class FirewallDiagnostics:
+    count: int
+    setting_names: tuple[str, ...]
+    event_hub_streams: tuple[ExistingEventHubDiag, ...]
+
 
 
 def _log_safe(value: str) -> str:
@@ -41,13 +94,15 @@ def _log_safe(value: str) -> str:
 async def cli_ensure_login(
     log: Log,
     suspend: Callable[[], Any],
+    *,
+    need_user_id: bool = True,
 ) -> tuple[str, str]:
     """Verify the Azure CLI is installed and the user is logged in.
 
     Performs ``az login`` (suspending the TUI) if necessary.
 
-    Returns ``(username, object_id)``.  *object_id* may be an empty string
-    if the signed-in-user lookup fails.
+    Returns ``(username, object_id)``.  *object_id* is an empty string if
+    *need_user_id* is false or the signed-in-user lookup fails.
 
     Raises :class:`RuntimeError` if the CLI is not found.
     Raises :class:`subprocess.CalledProcessError` if ``az login`` fails.
@@ -60,10 +115,6 @@ async def cli_ensure_login(
             "  Ubuntu:  curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash\n"
             "  Windows: winget install Microsoft.AzureCLI"
         )
-
-    result = await az_async("version", "--query", '"azure-cli"', "-o", "tsv")
-    version = result.stdout.strip() if result.returncode == 0 else "unknown"
-    log(f"[green]✓[/] Azure CLI {version}")
 
     # ``account show`` only reads the local profile cache, so an expired
     # session still passes it; a live ARM token proves the login really works.
@@ -84,6 +135,8 @@ async def cli_ensure_login(
     username = acc.stdout.strip()
     log(f"[green]✓[/] Logged in as [bold]{escape_rich_markup(username)}[/]")
 
+    if not need_user_id:
+        return username, ""
     oid_result = await az_async(
         "ad", "signed-in-user", "show", "--query", "id", "-o", "tsv"
     )
@@ -116,39 +169,155 @@ async def list_subscriptions(log: Log) -> list[dict]:
 # Discovery helpers
 # ---------------------------------------------------------------------------
 
-async def scan_event_hubs(
+async def _resource_graph(query: str, subs: list[dict]) -> list[dict] | None:
+    """Run *query* across *subs* through Azure Resource Graph.
+
+    Returns the rows, or ``None`` when Resource Graph is unavailable (CLI
+    error, blocked provider, unexpected output) so the caller can fall back to
+    per-subscription listing.
+    """
+    rows: list[dict] = []
+    skip_token: str | None = None
+    while True:
+        options: dict[str, Any] = {"resultFormat": "objectArray", "$top": 1000}
+        if skip_token:
+            options["$skipToken"] = skip_token
+        payload = {
+            "query": query,
+            "subscriptions": [s["id"] for s in subs],
+            "options": options,
+        }
+        result = await az_async(
+            "rest", "--method", "post",
+            "--url", _RESOURCE_GRAPH_URL,
+            "--body", json.dumps(payload),
+            "-o", "json",
+        )
+        if result.returncode != 0 or not (result.stdout or "").strip():
+            return None
+        try:
+            body = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if not isinstance(body, dict) or "data" not in body:
+            return None
+        data = body["data"]
+        if isinstance(data, dict):  # table format: {"columns": [...], "rows": [...]}
+            cols = [c.get("name") for c in data.get("columns") or []]
+            data = [dict(zip(cols, row, strict=False)) for row in data.get("rows") or []]
+        if not isinstance(data, list):
+            return None
+        rows.extend(r for r in data if isinstance(r, dict))
+        skip_token = body.get("$skipToken") or None
+        if not skip_token:
+            return rows
+
+
+async def _list_per_subscription(
     subs: list[dict],
     log: Log,
-) -> list[HubItem]:
-    """Scan *subs* for all accessible Event Hubs.
+    args_for: Callable[[str], tuple[str, ...]],
+    describe: str,
+) -> list[tuple[dict, list[dict]]]:
+    """Run one listing command per subscription, five at a time.
 
-    Returns a list of ``(sub_id, sub_name, rg, namespace, event_hub)`` tuples.
     Subscriptions that cannot be listed are skipped as long as another one
     works; if every subscription fails, raises :class:`RuntimeError` with the
     last CLI reason instead of reporting an empty result.
     """
-    items: list[HubItem] = []
-    succeeded = 0
-    last_error = ""
+    sem = asyncio.Semaphore(_SCAN_CONCURRENCY)
+
+    async def one(sub: dict) -> tuple[dict, subprocess.CompletedProcess]:
+        async with sem:
+            log(f"[cyan]i[/] Scanning {describe} in {escape_rich_markup(sub['name'])}…")
+            return sub, await az_async(*args_for(sub["id"]))
+
+    results = await asyncio.gather(*(one(s) for s in subs))
+    out: list[tuple[dict, list[dict]]] = []
     failed = 0
-    for sub in subs:
-        sub_id, sub_name = sub["id"], sub["name"]
-        safe_sub = escape_rich_markup(sub_name)
-        log(f"[cyan]i[/] Scanning {safe_sub}…")
-        ns_result = await az_async(
-            "eventhubs", "namespace", "list",
-            "--subscription", sub_id,
-            "--query", "[].{name:name, rg:resourceGroup}",
-            "-o", "json",
-        )
-        if ns_result.returncode != 0:
+    last_error = ""
+    for sub, res in results:
+        if res.returncode != 0:
             failed += 1
-            last_error = cli_result_error(ns_result)
-            log(f"[yellow]![/] Skipped {safe_sub}: {_log_safe(last_error)}")
+            last_error = cli_result_error(res)
+            log(
+                f"[yellow]![/] Skipped {escape_rich_markup(sub['name'])}: "
+                f"{_log_safe(last_error)}"
+            )
             continue
-        succeeded += 1
-        for ns_info in (json.loads(ns_result.stdout) or []):
-            ns, rg = ns_info["name"], ns_info["rg"]
+        try:
+            parsed = json.loads(res.stdout) if res.stdout.strip() else []
+        except ValueError:
+            parsed = []
+        out.append((sub, [r for r in (parsed or []) if isinstance(r, dict)]))
+    if failed and not out:
+        raise RuntimeError(last_error)
+    return out
+
+
+def _sub_names(subs: list[dict]) -> dict[str, tuple[str, str]]:
+    """Map lower-cased subscription id to ``(id, name)`` as the caller spelled it."""
+    return {s["id"].lower(): (s["id"], s["name"]) for s in subs}
+
+
+async def scan_event_hubs(
+    subs: list[dict],
+    log: Log,
+) -> list[DiscoveredHub]:
+    """Scan *subs* for all accessible Event Hubs.
+
+    Namespaces come from a single Resource Graph query, falling back to a
+    parallel per-subscription listing when Resource Graph is unavailable. The
+    hubs of all namespaces are then listed in parallel.
+
+    Subscriptions that cannot be listed are skipped as long as another one
+    works; if every subscription fails, raises :class:`RuntimeError` with the
+    last CLI reason instead of reporting an empty result.
+    """
+    if not subs:
+        return []
+    names = _sub_names(subs)
+    log(f"[cyan]i[/] Searching {len(subs)} subscription(s) for Event Hub namespaces…")
+
+    # (sub_id, sub_name, rg, namespace, disable_local_auth)
+    namespaces: list[tuple[str, str, str, str, bool]] = []
+    rows = await _resource_graph(_EVENT_HUB_NS_QUERY, subs)
+    if rows is not None:
+        for row in rows:
+            sub_id, sub_name = names.get(
+                str(row.get("subId", "")).lower(), (str(row.get("subId", "")), ""),
+            )
+            if not row.get("name") or not row.get("rg"):
+                continue
+            namespaces.append((
+                sub_id, sub_name, row["rg"], row["name"], bool(row.get("disableLocalAuth")),
+            ))
+    else:
+        listed = await _list_per_subscription(
+            subs, log,
+            lambda sub_id: (
+                "eventhubs", "namespace", "list",
+                "--subscription", sub_id,
+                "--query",
+                "[].{name:name, rg:resourceGroup, disableLocalAuth:disableLocalAuth}",
+                "-o", "json",
+            ),
+            "Event Hub namespaces",
+        )
+        for sub, ns_rows in listed:
+            for ns_info in ns_rows:
+                if not ns_info.get("name") or not ns_info.get("rg"):
+                    continue
+                namespaces.append((
+                    sub["id"], sub["name"], ns_info["rg"], ns_info["name"],
+                    bool(ns_info.get("disableLocalAuth")),
+                ))
+
+    sem = asyncio.Semaphore(_SCAN_CONCURRENCY)
+
+    async def hubs_of(ns_info: tuple[str, str, str, str, bool]) -> list[DiscoveredHub]:
+        sub_id, sub_name, rg, ns, local_auth_off = ns_info
+        async with sem:
             eh_result = await az_async(
                 "eventhubs", "eventhub", "list",
                 "--namespace-name", ns,
@@ -157,17 +326,78 @@ async def scan_event_hubs(
                 "--query", "[].name",
                 "-o", "json",
             )
-            if eh_result.returncode != 0:
-                continue
-            for eh in (json.loads(eh_result.stdout) or []):
-                items.append((sub_id, sub_name, rg, ns, eh))
-                log(
-                    f"[green]✓[/] {escape_rich_markup(eh)}  "
-                    f"(ns: {escape_rich_markup(ns)}, rg: {escape_rich_markup(rg)})"
-                )
-    if not items and failed and not succeeded:
-        raise RuntimeError(last_error)
-    return items
+        if eh_result.returncode != 0:
+            return []
+        try:
+            hub_names = json.loads(eh_result.stdout) if eh_result.stdout.strip() else []
+        except ValueError:
+            return []
+        return [
+            DiscoveredHub(
+                sub_id=sub_id, sub_name=sub_name, rg=rg, namespace=ns,
+                event_hub=eh, disable_local_auth=local_auth_off,
+            )
+            for eh in (hub_names or [])
+            if isinstance(eh, str)
+        ]
+
+    hubs = [h for group in await asyncio.gather(*(hubs_of(n) for n in namespaces)) for h in group]
+    hubs.sort(key=lambda h: (h.event_hub.lower(), h.namespace.lower(), h.sub_name.lower()))
+    for h in hubs:
+        log(
+            f"[green]✓[/] {escape_rich_markup(h.event_hub)}  "
+            f"(ns: {escape_rich_markup(h.namespace)}, rg: {escape_rich_markup(h.rg)})"
+        )
+    return hubs
+
+
+async def scan_all_firewalls(
+    subs: list[dict],
+    log: Log,
+) -> list[dict]:
+    """List Azure Firewalls across *subs*.
+
+    Uses one Resource Graph query, falling back to a parallel per-subscription
+    listing. Returns ``{name, rg, location, id, sub_id, sub_name}`` dicts sorted
+    by firewall then subscription name. Raises :class:`RuntimeError` with the
+    CLI's reason if every subscription fails on the fallback path.
+    """
+    if not subs:
+        return []
+    names = _sub_names(subs)
+    log(f"[cyan]i[/] Searching {len(subs)} subscription(s) for Azure Firewalls…")
+
+    firewalls: list[dict] = []
+    rows = await _resource_graph(_FIREWALL_QUERY, subs)
+    if rows is not None:
+        for row in rows:
+            raw_sub = str(row.get("subId", ""))
+            sub_id, sub_name = names.get(raw_sub.lower(), (raw_sub, ""))
+            firewalls.append({
+                "name": row.get("name", ""), "rg": row.get("rg", ""),
+                "location": row.get("location", ""), "id": row.get("id", ""),
+                "sub_id": sub_id, "sub_name": sub_name,
+            })
+    else:
+        listed = await _list_per_subscription(
+            subs, log,
+            lambda sub_id: (
+                "network", "firewall", "list",
+                "--subscription", sub_id,
+                "--query", "[].{name:name, rg:resourceGroup, location:location, id:id}",
+                "-o", "json",
+            ),
+            "Azure Firewalls",
+        )
+        for sub, fw_rows in listed:
+            for fw in fw_rows:
+                firewalls.append({
+                    "name": fw.get("name", ""), "rg": fw.get("rg", ""),
+                    "location": fw.get("location", ""), "id": fw.get("id", ""),
+                    "sub_id": sub["id"], "sub_name": sub["name"],
+                })
+    firewalls.sort(key=lambda fw: (str(fw["name"]).lower(), str(fw["sub_name"]).lower()))
+    return firewalls
 
 
 async def scan_firewalls(
@@ -190,6 +420,90 @@ async def scan_firewalls(
     if result.returncode != 0:
         raise RuntimeError(cli_result_error(result))
     return json.loads(result.stdout) if result.stdout.strip() else []
+
+
+async def list_firewall_diagnostics(fw_id: str) -> FirewallDiagnostics:
+    """Inspect the diagnostic settings already on a firewall (best effort).
+
+    Any failure yields an empty result rather than an error: this only
+    informs the user, it never blocks the wizard.
+    """
+    empty = FirewallDiagnostics(count=0, setting_names=(), event_hub_streams=())
+    result = await az_async(
+        "monitor", "diagnostic-settings", "list", "--resource", fw_id, "-o", "json",
+    )
+    if result.returncode != 0 or not (result.stdout or "").strip():
+        return empty
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return empty
+    if isinstance(data, dict):
+        data = data.get("value")
+    if not isinstance(data, list):
+        return empty
+    settings = [s for s in data if isinstance(s, dict)]
+
+    streams: list[ExistingEventHubDiag] = []
+    for s in settings:
+        match = _EH_AUTH_RULE_RE.search(str(s.get("eventHubAuthorizationRuleId") or ""))
+        if not match:
+            continue
+        streams.append(ExistingEventHubDiag(
+            setting_name=str(s.get("name") or ""),
+            sub_id=match.group("sub_id"),
+            rg=match.group("rg"),
+            namespace=match.group("ns"),
+            event_hub=(s.get("eventHubName") or "").strip(),
+        ))
+    return FirewallDiagnostics(
+        count=len(settings),
+        setting_names=tuple(s["name"] for s in settings if s.get("name")),
+        event_hub_streams=tuple(streams),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Namespace naming
+# ---------------------------------------------------------------------------
+
+def default_namespace_name(location: str) -> str:
+    """Suggest a namespace name; the random suffix keeps the global name unique."""
+    return f"ehns-fwlogs-{location_short(location)}-{secrets.token_hex(2)}"
+
+
+def validate_namespace_name(name: str) -> str | None:
+    """Return a short reason if *name* breaks Event Hub namespace naming rules."""
+    if not 6 <= len(name) <= 50:
+        return "Namespace name must be 6 to 50 characters long."
+    if not re.fullmatch(r"[A-Za-z0-9-]+", name):
+        return "Namespace name may only contain letters, digits and hyphens."
+    if not re.match(r"[A-Za-z]", name):
+        return "Namespace name must start with a letter."
+    if not re.search(r"[A-Za-z0-9]$", name):
+        return "Namespace name must end with a letter or digit."
+    return None
+
+
+async def check_namespace_available(sub_id: str, ns: str) -> tuple[bool, str]:
+    """Ask Azure whether *ns* is free. Best effort: unknown counts as available."""
+    result = await az_async(
+        "eventhubs", "namespace", "exists",
+        "--subscription", sub_id, "--name", ns, "-o", "json",
+    )
+    if result.returncode == 0 and (result.stdout or "").strip():
+        try:
+            data = json.loads(result.stdout)
+        except ValueError:
+            return True, ""
+        if isinstance(data, dict) and "nameAvailable" in data:
+            if data["nameAvailable"]:
+                return True, ""
+            return False, (
+                data.get("message") or data.get("reason")
+                or f"Namespace '{ns}' is not available."
+            )
+    return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +659,8 @@ async def deploy_new_hub(
     using_existing_rg: bool,
     log: Log,
     warnings: list[str] | None = None,
+    *,
+    include_flow_logs: bool = False,
 ) -> str:
     """Deploy an Event Hub namespace + hub, configure diagnostics, and (for
     Entra ID) assign the Data Receiver RBAC role.
@@ -389,6 +705,22 @@ async def deploy_new_hub(
             check=True,
         )
     log("[green]✓[/] Resource group ready")
+
+    # The resource provider is not registered in fresh subscriptions, and the
+    # namespace create fails with an unhelpful error until it is.
+    prov = await az_async(
+        "provider", "show", "--subscription", sub_id,
+        "--namespace", "Microsoft.EventHub",
+        "--query", "registrationState", "-o", "tsv",
+    )
+    if prov.returncode == 0 and prov.stdout.strip().lower() == "notregistered":
+        log("[cyan]i[/] Registering Microsoft.EventHub resource provider…")
+        await az_async(
+            "provider", "register", "--subscription", sub_id,
+            "--namespace", "Microsoft.EventHub", "--wait", "--output", "none",
+            check=True,
+        )
+        log("[green]✓[/] Microsoft.EventHub provider registered")
 
     # Namespace
     log(f"[cyan]i[/] Creating namespace '{safe_ns}' (Basic SKU)…")
@@ -470,18 +802,19 @@ async def deploy_new_hub(
         "--query", "value[?categoryType=='Logs'].name",
         "-o", "json",
     )
+    target_cats = VIEWER_CATEGORIES if include_flow_logs else STANDARD_CATEGORIES
     available_cats: list[str] = []
     if cats_result.returncode == 0 and cats_result.stdout.strip():
         all_cats: list[str] = json.loads(cats_result.stdout) or []
-        available_cats = [c for c in VIEWER_CATEGORIES if c in all_cats]
-        unknown = [c for c in all_cats if c.startswith("AZFW") and c not in VIEWER_CATEGORIES]
+        available_cats = [c for c in target_cats if c in all_cats]
+        unknown = [c for c in all_cats if c.startswith("AZFW") and c not in target_cats]
         if unknown:
             log(
                 "[cyan]i[/] Not enabling categories the viewer does not display: "
                 f"{escape_rich_markup(', '.join(unknown))}"
             )
     if not available_cats:
-        available_cats = list(VIEWER_CATEGORIES)
+        available_cats = list(target_cats)
     diag_logs = json.dumps([{"category": c, "enabled": True} for c in available_cats])
 
     log(f"[cyan]i[/] Configuring diagnostic settings '{escape_rich_markup(diag_name)}'…")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import TYPE_CHECKING, cast
 
 from rich.text import Text
@@ -9,6 +10,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
+    Checkbox,
     ContentSwitcher,
     Input,
     Label,
@@ -25,18 +27,34 @@ from helpers import display_safe, escape_rich_markup
 from viewer.cache import cache_path
 
 from .operations import (
+    DiscoveredHub,
+    ExistingEventHubDiag,
+    FirewallDiagnostics,
+    check_namespace_available,
     cli_ensure_login,
+    default_namespace_name,
     deploy_new_hub,
+    list_firewall_diagnostics,
     list_subscriptions,
     resolve_sas_conn_str,
+    scan_all_firewalls,
     scan_event_hubs,
-    scan_firewalls,
+    validate_namespace_name,
 )
 from .services import write_env, write_env_entra
-from .utils import cli_error_text, location_short
+from .utils import cli_error_text
 
 if TYPE_CHECKING:
     from .app import WizardApp
+
+
+LISTEN_RULE_DEFAULT = "az-firewall-watch-listen"
+SEND_RULE_DEFAULT = "az-firewall-watch-send"
+DIAG_NAME_DEFAULT = "az-firewall-watch-diag"
+EVENT_HUB_DEFAULT = "firewall-logs"
+DIAG_SETTINGS_LIMIT = 5
+
+_NAMESPACE_NAME = re.compile(r"[A-Za-z0-9-]+")
 
 
 def _plain(value: object) -> Text:
@@ -51,6 +69,29 @@ def _log_safe(value: object) -> str:
     return "\n".join(escape_rich_markup(line) for line in str(value).split("\n"))
 
 
+def _fqdn(namespace: str) -> str:
+    return f"{namespace}.servicebus.windows.net"
+
+
+def _matches(query: str, *fields: object) -> bool:
+    """Case-insensitive substring match of *query* against any of *fields*."""
+    needle = query.strip().lower()
+    return not needle or any(needle in str(field).lower() for field in fields)
+
+
+def _policy_context_text() -> Text:
+    permissions = (
+        "Windows access permissions apply"
+        if os.name == "nt" else "file mode 0600 requested on write"
+    )
+    return _plain(
+        "Reads the firewall, its policy and IP groups via Azure Resource Manager\n"
+        "(read-only, Reader role) for the Firewall / Policy / IP Groups tabs and\n"
+        "the evaluation trace. Nothing is written to Azure.\n"
+        f"Local cache: {cache_path()} (1 h; {permissions})"
+    )
+
+
 class _WizardScreen(Screen):
     """Base screen that exposes a typed accessor for :class:`WizardApp`."""
 
@@ -59,28 +100,16 @@ class _WizardScreen(Screen):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if self.INPUT_SUBMIT_BUTTON is not None:
             event.stop()
-            button = self.query_one(f"#{self.INPUT_SUBMIT_BUTTON}", Button)
-            if button.is_on_screen and not button.disabled:
-                button.press()
+            self._press_if_usable(self.INPUT_SUBMIT_BUTTON)
+
+    def _press_if_usable(self, button_id: str) -> None:
+        button = self.query_one(f"#{button_id}", Button)
+        if button.is_on_screen and not button.disabled:
+            button.press()
 
     @property
     def _wizard_app(self) -> WizardApp:
         return cast("WizardApp", self.app)
-
-    async def _ask_auth_and_context(self) -> tuple[str, bool] | None:
-        """Ask for the auth method, then the policy context. Back on the policy
-        context dialog returns to the auth dialog (keeping the earlier choice);
-        Back on the auth dialog returns ``None`` to the calling screen."""
-        auth_method: str | None = "entra"
-        while True:
-            auth_method = await self.app.push_screen_wait(
-                AuthMethodScreen(initial=auth_method or "entra")
-            )
-            if auth_method is None:
-                return None
-            policy_context = await self.app.push_screen_wait(PolicyContextScreen())
-            if policy_context is not None:
-                return auth_method, policy_context
 
 
 class _SafeRadioSet(RadioSet):
@@ -113,11 +142,11 @@ class WelcomeScreen(Screen):
                     id="opt-discover",
                     value=True,
                 )
-                yield RadioButton("Enter existing Event Hub data", id="opt-enter")
+                yield RadioButton("Enter existing Event Hub (Entra ID)", id="opt-enter")
                 yield RadioButton("Paste SAS connection string", id="opt-paste")
                 yield Static("New Event Hub", classes="wiz-section")
                 yield RadioButton(
-                    "Deploy new Event Hub and Diagnostics settings",
+                    "Deploy new Event Hub for an Azure Firewall",
                     id="opt-deploy",
                 )
             yield Static(
@@ -187,56 +216,76 @@ class ConfirmCreateRuleScreen(ModalScreen[bool]):
             self.dismiss(False)
 
 
-class AuthMethodScreen(ModalScreen[str | None]):
-    """Sub-choice modal: Entra ID or SAS connection string."""
+class ConnectOptionsScreen(ModalScreen[tuple[str, bool] | None]):
+    """One dialog for the auth method and the policy context of an existing hub.
 
-    def __init__(self, initial: str = "entra") -> None:
+    Dismisses with ``(auth_method, policy_context)`` or ``None`` on Back."""
+
+    def __init__(
+        self,
+        initial_auth: str = "entra",
+        initial_policy_context: bool = True,
+        sas_disabled: bool = False,
+    ) -> None:
         super().__init__()
-        self._initial = initial
+        self._sas_disabled = sas_disabled
+        self._initial_sas = initial_auth == "sas" and not sas_disabled
+        self._initial_policy_context = initial_policy_context
 
     def compose(self):
         with Vertical(classes="wiz-box"):
-            yield Static("How do you want to connect?", classes="wiz-title")
-            yield Static(
-                "Entra ID - no secrets stored.\n"
-                "  Uses existing Azure CLI login, managed identity,\n"
-                "  environment credentials, etc.\n"
-                "  Prerequisite: Your identity must have the\n"
-                "  'Azure Event Hubs Data Receiver' role on the namespace or hub.\n\n"
-                "SAS auth rule - a connection string is stored in .env",
-                classes="wiz-info",
-            )
-            with RadioSet(id="auth-radio"):
-                yield RadioButton(
-                    "Entra ID (recommended)",
-                    id="opt-entra",
-                    value=self._initial != "sas",
+            yield Static("Connection options", classes="wiz-title")
+            with VerticalScroll(id="connect-body"):
+                yield Static("Authentication", classes="wiz-section")
+                with RadioSet(id="auth-radio"):
+                    yield RadioButton(
+                        "Entra ID (recommended, no secrets)",
+                        id="opt-entra",
+                        value=not self._initial_sas,
+                    )
+                    yield RadioButton(
+                        "SAS auth rule (stored in .env)",
+                        id="opt-sas",
+                        value=self._initial_sas,
+                        disabled=self._sas_disabled,
+                    )
+                if self._sas_disabled:
+                    yield Static(
+                        "SAS local authentication is disabled on this namespace.",
+                        classes="wiz-warn",
+                        id="lbl-sas-disabled",
+                    )
+                yield Static(
+                    "Entra ID uses your Azure CLI login, managed identity etc. and needs\n"
+                    "the 'Azure Event Hubs Data Receiver' role on the namespace or hub.",
+                    classes="wiz-info",
                 )
-                yield RadioButton(
-                    "SAS auth rule",
-                    id="opt-sas",
-                    value=self._initial == "sas",
+                yield Static("Policy context", classes="wiz-section")
+                yield Checkbox(
+                    "Enable policy context (recommended)",
+                    value=self._initial_policy_context,
+                    id="chk-policy-context",
                 )
+                yield Static(_policy_context_text(), classes="wiz-info", id="context-explain")
             with Horizontal(classes="wiz-buttons"):
                 yield Button("Back", id="btn-back", variant="default")
-                yield Button("Next →", id="btn-next", variant="primary")
+                yield Button("Connect →", id="btn-next", variant="primary")
+
+    def _choice(self) -> tuple[str, bool]:
+        radio = self.query_one("#auth-radio", RadioSet)
+        pressed = radio.pressed_button
+        auth = "sas" if pressed is not None and pressed.id == "opt-sas" and not self._sas_disabled else "entra"
+        return auth, self.query_one("#chk-policy-context", Checkbox).value
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-back":
             self.dismiss(None)
-            return
-        if event.button.id == "btn-next":
-            radio = self.query_one("#auth-radio", RadioSet)
-            if radio.pressed_button is None:
-                return
-            match radio.pressed_button.id:
-                case "opt-entra":
-                    self.dismiss("entra")
-                case "opt-sas":
-                    self.dismiss("sas")
+        elif event.button.id == "btn-next":
+            self.dismiss(self._choice())
 
     def on_key(self, event) -> None:
         if event.key in ("escape", "q"):
+            event.stop()
             self.dismiss(None)
 
 
@@ -298,7 +347,7 @@ def _entity_path(conn_str: str) -> str:
 
 
 class PasteConnectionScreen(_WizardScreen):
-    """Option 3 — paste a SAS connection string."""
+    """Paste a SAS connection string."""
 
     INPUT_SUBMIT_BUTTON = "btn-save"
 
@@ -365,8 +414,33 @@ class PasteConnectionScreen(_WizardScreen):
         self.app.exit(True)
 
 
+def normalize_namespace_host(value: str) -> tuple[str, str | None]:
+    """Turn the namespace a user typed into a host name.
+
+    Returns ``(host, error)``. A bare name such as ``mynamespace`` becomes
+    ``mynamespace.servicebus.windows.net``; a full host name is kept as typed,
+    including sovereign clouds (``*.servicebus.usgovcloudapi.net`` etc.). An
+    ``sb://`` or ``https://`` prefix and a trailing ``/`` are dropped."""
+    ns = value.strip()
+    for prefix in ("sb://", "https://"):
+        if ns.lower().startswith(prefix):
+            ns = ns[len(prefix):]
+    ns = ns.rstrip("/")
+    if not ns:
+        return "", "Namespace must not be empty."
+    if any(ch.isspace() for ch in ns) or "/" in ns or ":" in ns:
+        return "", "Namespace must not contain spaces, ports or paths."
+    if "." not in ns:
+        if not _NAMESPACE_NAME.fullmatch(ns):
+            return "", "Namespace name may only contain letters, digits and hyphens."
+        return _fqdn(ns), None
+    if ".servicebus." not in ns.lower():
+        return "", "Expected a namespace name or <name>.servicebus.windows.net"
+    return ns, None
+
+
 class EnterExistingHubScreen(_WizardScreen):
-    """Option 3 — enter existing Event Hub name, connect with Entra ID."""
+    """Enter an existing Event Hub by name, connect with Entra ID."""
 
     INPUT_SUBMIT_BUTTON = "btn-save"
 
@@ -382,7 +456,7 @@ class EnterExistingHubScreen(_WizardScreen):
                 classes="wiz-info",
             )
             yield Input(
-                placeholder="mynamespace.servicebus.windows.net",
+                placeholder="mynamespace (or mynamespace.servicebus.windows.net)",
                 id="inp-ns",
             )
             yield Input(
@@ -405,21 +479,15 @@ class EnterExistingHubScreen(_WizardScreen):
             self._validate_and_save()
 
     def _validate_and_save(self) -> None:
-        ns = self.query_one("#inp-ns", Input).value.strip()
+        ns, error = normalize_namespace_host(self.query_one("#inp-ns", Input).value)
         hub = self.query_one("#inp-hub", Input).value.strip()
         err_label = self.query_one("#lbl-error", Label)
         err_label.display = False
 
-        if not ns:
-            err_label.update("Namespace must not be empty.")
-            err_label.display = True
-            return
-        if not ns.endswith(".servicebus.windows.net"):
-            err_label.update("Expected format: <name>.servicebus.windows.net")
-            err_label.display = True
-            return
-        if not hub:
-            err_label.update("Event Hub name must not be empty.")
+        if error is None and not hub:
+            error = "Event Hub name must not be empty."
+        if error is not None:
+            err_label.update(error)
             err_label.display = True
             return
 
@@ -435,9 +503,12 @@ class EnterExistingHubScreen(_WizardScreen):
 
 
 class PickExistingScreen(_WizardScreen):
-    """Option 1 — pick an existing Event Hub from subscriptions."""
+    """Discover the Event Hubs of all subscriptions and pick one."""
 
-    _items: list
+    INPUT_SUBMIT_BUTTON = "btn-select"
+
+    _items: list[DiscoveredHub]
+    _filtered: list[DiscoveredHub]
 
     def compose(self):
         with Vertical(classes="wiz-box"):
@@ -456,7 +527,10 @@ class PickExistingScreen(_WizardScreen):
                         yield Button("Back", id="btn-back-loading", variant="default")
 
                 with Vertical(id="phase-select"):
-                    yield Static("Available Event Hubs:", classes="wiz-info")
+                    yield Input(
+                        placeholder="Filter by hub, namespace, RG or subscription…",
+                        id="inp-hub-filter",
+                    )
                     yield ListView(id="hub-list")
                     yield Label("", id="lbl-select-error", classes="wiz-error")
                     with Horizontal(classes="wiz-buttons"):
@@ -465,6 +539,7 @@ class PickExistingScreen(_WizardScreen):
 
     def on_mount(self) -> None:
         self._items = []
+        self._filtered = []
         self._resolving_sas = False
         self.query_one("#lbl-scan-error", Label).display = False
         self.query_one("#lbl-select-error", Label).display = False
@@ -474,13 +549,13 @@ class PickExistingScreen(_WizardScreen):
     async def _run_scan(self) -> None:
         log = self.query_one("#scan-log", RichLog)
         try:
-            await cli_ensure_login(log.write, self.app.suspend)
+            await cli_ensure_login(log.write, self.app.suspend, need_user_id=False)
             subs = await list_subscriptions(log.write)
             items = await scan_event_hubs(subs, log.write)
             if not items:
                 self._show_error("No Event Hubs found in your accessible subscriptions.")
                 return
-            self._show_results(items)
+            await self._show_results(items)
         except Exception as exc:
             self._show_error(str(exc))
 
@@ -490,12 +565,37 @@ class PickExistingScreen(_WizardScreen):
         err.update(_plain(message))
         err.display = True
 
-    def _show_results(self, items: list) -> None:
-        self._items = items
-        lv = self.query_one("#hub-list", ListView)
-        for _sid, sub_name, rg, ns, eh in items:
-            lv.append(ListItem(Static(_plain(f"{eh}  (ns: {ns}, rg: {rg}, sub: {sub_name})"))))
+    async def _show_results(self, items: list[DiscoveredHub]) -> None:
+        self._items = list(items)
+        await self._apply_filter("")
         self.query_one(ContentSwitcher).current = "phase-select"
+        self.query_one("#inp-hub-filter", Input).focus()
+
+    async def _apply_filter(self, query: str) -> None:
+        self._filtered = [
+            hub for hub in self._items
+            if _matches(query, hub.event_hub, hub.namespace, hub.rg, hub.sub_name)
+        ]
+        lv = self.query_one("#hub-list", ListView)
+        await lv.clear()
+        await lv.extend(
+            ListItem(Static(_plain(
+                f"{hub.event_hub}  (ns: {hub.namespace}, rg: {hub.rg}, sub: {hub.sub_name})"
+            )))
+            for hub in self._filtered
+        )
+        lv.index = 0 if self._filtered else None
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "inp-hub-filter":
+            event.stop()
+            self.query_one("#lbl-select-error", Label).display = False
+            await self._apply_filter(event.value)
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if event.list_view.id == "hub-list":
+            event.stop()
+            self._confirm_selection()
 
     def _back_to_select(self) -> None:
         """Leave the SAS resolution phase and show the hub list again."""
@@ -515,29 +615,35 @@ class PickExistingScreen(_WizardScreen):
 
     def _confirm_selection(self) -> None:
         lv = self.query_one("#hub-list", ListView)
-        if lv.index is None:
-            err = self.query_one("#lbl-select-error", Label)
-            err.update("Please select an Event Hub from the list.")
+        err = self.query_one("#lbl-select-error", Label)
+        if lv.index is None or not 0 <= lv.index < len(self._filtered):
+            err.update(
+                "Please select an Event Hub from the list."
+                if self._filtered else "No Event Hub matches the filter."
+            )
             err.display = True
             return
-        self.query_one("#lbl-select-error", Label).display = False
-        self._run_confirm(lv.index)
+        err.display = False
+        self._run_confirm(self._filtered[lv.index])
 
     @work(exclusive=True)
-    async def _run_confirm(self, idx: int) -> None:
-        sub_id, _sub_name, rg, ns, eh = self._items[idx]
-
-        choice = await self._ask_auth_and_context()
+    async def _run_confirm(self, hub: DiscoveredHub) -> None:
+        choice = await self.app.push_screen_wait(
+            ConnectOptionsScreen(sas_disabled=hub.disable_local_auth)
+        )
         if choice is None:
             return
         auth_method, policy_context = choice
 
         if auth_method == "entra":
-            write_env_entra(self._wizard_app.env_file, f"{ns}.servicebus.windows.net", eh, policy_context=policy_context)
+            write_env_entra(
+                self._wizard_app.env_file, _fqdn(hub.namespace), hub.event_hub,
+                policy_context=policy_context,
+            )
             self.app.exit(True)
             return
 
-        rule_name = "az-firewall-watch-listen"
+        rule_name = LISTEN_RULE_DEFAULT
         log = self.query_one("#scan-log", RichLog)
         self._resolving_sas = True
         self.query_one("#lbl-scan-status", Static).update("Configuring SAS authorization rule…")
@@ -547,12 +653,12 @@ class PickExistingScreen(_WizardScreen):
 
         async def _confirm_create() -> bool:
             return await self.app.push_screen_wait(
-                ConfirmCreateRuleScreen(rule_name=rule_name, namespace=ns, event_hub=eh)
+                ConfirmCreateRuleScreen(rule_name=rule_name, namespace=hub.namespace, event_hub=hub.event_hub)
             )
 
         try:
             conn_str = await resolve_sas_conn_str(
-                sub_id, rg, ns, eh, rule_name, log.write, _confirm_create
+                hub.sub_id, hub.rg, hub.namespace, hub.event_hub, rule_name, log.write, _confirm_create
             )
             if not conn_str:
                 self._resolving_sas = False
@@ -566,14 +672,90 @@ class PickExistingScreen(_WizardScreen):
             self._show_error(f"Failed to configure auth rule: {cli_error_text(exc)}")
 
 
-class DeployNewScreen(_WizardScreen):
-    """Option 2 — discover firewall, deploy new Event Hub + diagnostics."""
+class CustomizeNamesScreen(ModalScreen[dict[str, str] | None]):
+    """Edit the resource names of a new deployment.
 
-    _subs: list
+    Dismisses with the updated names (same keys as *values*) or ``None``."""
+
+    FIELDS: tuple[tuple[str, str, str], ...] = (
+        ("rg", "inp-rg", "Resource group:"),
+        ("ns", "inp-ns-deploy", "Event Hub namespace:"),
+        ("eh_name", "inp-eh-name", "Event Hub name:"),
+        ("listen_rule", "inp-listen-rule", "Listen auth rule (SAS):"),
+        ("send_rule", "inp-send-rule", "Send auth rule (diagnostics):"),
+        ("diag_name", "inp-diag-name", "Diagnostic setting:"),
+    )
+
+    def __init__(self, values: dict[str, str], auth_method: str = "entra") -> None:
+        super().__init__()
+        self._values = dict(values)
+        self._auth_method = auth_method
+
+    def _visible_fields(self) -> list[tuple[str, str, str]]:
+        return [
+            field for field in self.FIELDS
+            if field[0] != "listen_rule" or self._auth_method == "sas"
+        ]
+
+    def compose(self):
+        with Vertical(classes="wiz-box"):
+            yield Static("Customize names", classes="wiz-title")
+            with VerticalScroll(id="naming-fields"):
+                for key, input_id, label in self._visible_fields():
+                    yield Label(label)
+                    yield Input(value=self._values.get(key, ""), id=input_id)
+            yield Label("", id="lbl-naming-error", classes="wiz-error")
+            with Horizontal(classes="wiz-buttons"):
+                yield Button("Cancel", id="btn-cancel", variant="default")
+                yield Button("Apply", id="btn-apply", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#lbl-naming-error", Label).display = False
+
+    def _apply(self) -> None:
+        err = self.query_one("#lbl-naming-error", Label)
+        err.display = False
+        updated = dict(self._values)
+        for key, input_id, _label in self._visible_fields():
+            updated[key] = self.query_one(f"#{input_id}", Input).value.strip()
+            if not updated[key]:
+                err.update("All fields are required.")
+                err.display = True
+                return
+        ns_error = validate_namespace_name(updated["ns"])
+        if ns_error:
+            err.update(_plain(ns_error))
+            err.display = True
+            return
+        self.dismiss(updated)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-apply":
+            self._apply()
+        elif event.button.id == "btn-cancel":
+            self.dismiss(None)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._apply()
+
+    def on_key(self, event) -> None:
+        if event.key == "escape":
+            event.stop()
+            self.dismiss(None)
+
+
+class DeployNewScreen(_WizardScreen):
+    """Find the firewall(s), then deploy a new Event Hub + diagnostics for one."""
+
+    _subs: list[dict]
+    _firewalls: list[dict]
+    _fw_filtered: list[dict]
+    _selected_fw: dict
+    _fw_diag: FirewallDiagnostics
+    _existing_streams: list[ExistingEventHubDiag]
     _target_sub: str
     _target_sub_name: str
-    _firewalls: list
-    _selected_fw: dict
     _location: str
     _rg: str
     _ns: str
@@ -582,67 +764,78 @@ class DeployNewScreen(_WizardScreen):
     _send_rule: str
     _diag_name: str
     _auth_method: str
-    _current_user_id: str
     _policy_context: bool
+    _include_flow_logs: bool
+    _current_user_id: str
+    _auto_selected_fw: bool
+    _showed_existing_diag: bool
+    _progress_origin: str
 
     def compose(self):
         with Vertical(classes="wiz-box"):
             yield Static("Deploy New Event Hub", classes="wiz-title")
             with ContentSwitcher(initial="step-loading"):
                 with Vertical(id="step-loading"):
-                    yield Static("Checking Azure CLI…", classes="wiz-info")
+                    yield Static(
+                        "Signing in and looking for Azure Firewalls…",
+                        classes="wiz-info",
+                        id="lbl-loading-status",
+                    )
                     yield RichLog(id="deploy-log", highlight=True, markup=True)
                     yield LoadingIndicator(id="deploy-spinner")
                     yield Label("", id="lbl-deploy-error", classes="wiz-error")
                     with Horizontal(classes="wiz-buttons"):
                         yield Button("Back", id="btn-back-loading", variant="default")
 
-                with Vertical(id="step-subscription"):
-                    yield Static("Select a subscription:", classes="wiz-info")
-                    yield ListView(id="sub-list")
-                    with Horizontal(classes="wiz-buttons"):
-                        yield Button("Back", id="btn-back-sub", variant="default")
-                        yield Button("Next →", id="btn-next-sub", variant="primary")
-
                 with Vertical(id="step-firewall"):
-                    yield Static("Select a firewall:", classes="wiz-info")
-                    yield RichLog(id="fw-scan-log", highlight=True, markup=True)
-                    yield LoadingIndicator(id="fw-spinner")
+                    yield Input(
+                        placeholder="Filter by firewall, RG, location or subscription…",
+                        id="inp-fw-filter",
+                    )
                     yield ListView(id="fw-list")
                     yield Label("", id="lbl-fw-error", classes="wiz-error")
                     with Horizontal(classes="wiz-buttons"):
                         yield Button("Back", id="btn-back-fw", variant="default")
                         yield Button("Next →", id="btn-next-fw", variant="primary")
 
-                with Vertical(id="step-naming"):
-                    yield Static("Resource naming:", classes="wiz-info")
-                    with VerticalScroll(id="naming-fields"):
-                        yield Label("Resource group name:")
-                        yield Input(id="inp-rg")
-                        yield Label("Event Hub namespace name:")
-                        yield Input(id="inp-ns-deploy")
-                        yield Label("Event Hub name:")
-                        yield Input(value="firewall-logs", id="inp-eh-name")
-                        yield Label("Listen auth rule name:")
-                        yield Input(value="az-firewall-watch-listen", id="inp-listen-rule")
-                        yield Label("Send auth rule name:")
-                        yield Input(value="az-firewall-watch-send", id="inp-send-rule")
-                        yield Label("Diagnostic setting name:")
-                        yield Input(value="az-firewall-watch-diag", id="inp-diag-name")
-                    yield Label("", id="lbl-naming-error", classes="wiz-error")
+                with Vertical(id="step-existing-diag"):
+                    yield Static("", id="existing-diag-text", classes="wiz-info")
+                    yield ListView(id="existing-diag-list")
                     with Horizontal(classes="wiz-buttons"):
-                        yield Button("Back", id="btn-back-naming", variant="default")
-                        yield Button("Next →", id="btn-next-naming", variant="primary")
+                        yield Button("Back", id="btn-back-existing", variant="default")
+                        yield Button("Deploy new anyway", id="btn-deploy-anyway", variant="default")
+                        yield Button("Connect to existing", id="btn-connect-existing", variant="success")
 
-                with Vertical(id="step-summary"):
-                    yield Static("Deployment Summary:", classes="wiz-info")
-                    yield Static("", id="summary-text")
+                with Vertical(id="step-configure"):
+                    with VerticalScroll(id="configure-body"):
+                        yield Static("", id="summary-text")
+                        yield Label("", id="lbl-diag-limit-warn", classes="wiz-warn")
+                        yield Label("", id="lbl-diag-update-note", classes="wiz-info")
+                        yield Static("Authentication", classes="wiz-section")
+                        with RadioSet(id="deploy-auth-radio"):
+                            yield RadioButton(
+                                "Entra ID (recommended, no secrets)", id="opt-deploy-entra", value=True,
+                            )
+                            yield RadioButton("SAS auth rule (stored in .env)", id="opt-deploy-sas")
+                        yield Static("Options", classes="wiz-section")
+                        yield Checkbox(
+                            "Policy context — read firewall/policy via ARM (local cache)",
+                            value=True,
+                            id="chk-deploy-context",
+                        )
+                        yield Checkbox(
+                            "Include FlowTrace & FatFlow logs (high volume, troubleshooting)",
+                            value=False,
+                            id="chk-deploy-flow-logs",
+                        )
+                    yield Label("", id="lbl-configure-error", classes="wiz-error")
                     with Horizontal(classes="wiz-buttons"):
-                        yield Button("Back", id="btn-back-summary", variant="default")
+                        yield Button("Back", id="btn-back-configure", variant="default")
+                        yield Button("Customize names…", id="btn-customize-names", variant="default")
                         yield Button("Deploy", id="btn-deploy", variant="success")
 
                 with Vertical(id="step-progress"):
-                    yield Static("Deploying…", classes="wiz-info")
+                    yield Static("Deploying…", classes="wiz-info", id="lbl-progress-status")
                     yield RichLog(id="progress-log", highlight=True, markup=True)
                     yield LoadingIndicator(id="progress-spinner")
                     with Horizontal(classes="wiz-buttons"):
@@ -652,16 +845,26 @@ class DeployNewScreen(_WizardScreen):
     def on_mount(self) -> None:
         self._subs = []
         self._firewalls = []
-        self._auth_method = "sas"
+        self._fw_filtered = []
+        self._selected_fw = {}
+        self._fw_diag = FirewallDiagnostics(count=0, setting_names=(), event_hub_streams=())
+        self._existing_streams = []
+        self._auth_method = "entra"
         self._policy_context = True
+        self._include_flow_logs = False
         self._current_user_id = ""
-        self._scan_gen = 0
-        self.query_one("#btn-continue-progress", Button).display = False
-        self.query_one("#lbl-deploy-error", Label).display = False
-        self.query_one("#lbl-fw-error", Label).display = False
-        self.query_one("#lbl-naming-error", Label).display = False
-        self.query_one("#fw-list", ListView).display = False
+        self._auto_selected_fw = False
+        self._showed_existing_diag = False
+        self._progress_origin = "step-configure"
+        self._set_names_from_firewall({"rg": "", "location": "", "sub_id": "", "sub_name": ""})
+        for widget_id in (
+            "#btn-continue-progress", "#lbl-deploy-error", "#lbl-fw-error",
+            "#lbl-configure-error", "#lbl-diag-limit-warn", "#lbl-diag-update-note",
+        ):
+            self.query_one(widget_id).display = False
         self._run_loading()
+
+    # ── step-loading ────────────────────────────────────────────────────────
 
     @work(exclusive=True)
     async def _run_loading(self) -> None:
@@ -674,9 +877,27 @@ class DeployNewScreen(_WizardScreen):
                 self._deploy_error("No enabled subscriptions found.")
                 return
             self._subs = subs
-            self._advance_to_subscription()
+            fws = await scan_all_firewalls(subs, log.write)
+            if not fws:
+                self._deploy_error(
+                    "No Azure Firewalls found in your accessible subscriptions.\n"
+                    "Deployment requires an existing firewall to determine the region."
+                )
+                return
+            self._firewalls = list(fws)
+            if len(self._firewalls) == 1:
+                self._auto_selected_fw = True
+                self.query_one("#lbl-loading-status", Static).update(
+                    _plain(f"Found firewall {self._firewalls[0]['name']}; checking its diagnostic settings…")
+                )
+                await self._choose_firewall(self._firewalls[0], log)
+                return
+            self._auto_selected_fw = False
+            await self._apply_fw_filter("")
+            self.query_one(ContentSwitcher).current = "step-firewall"
+            self.query_one("#inp-fw-filter", Input).focus()
         except Exception as exc:
-            self._deploy_error(str(exc))
+            self._deploy_error(cli_error_text(exc))
 
     def _deploy_error(self, message: str) -> None:
         self.query_one("#deploy-spinner", LoadingIndicator).display = False
@@ -684,196 +905,323 @@ class DeployNewScreen(_WizardScreen):
         err.update(_plain(message))
         err.display = True
 
-    def _advance_to_subscription(self) -> None:
-        lv = self.query_one("#sub-list", ListView)
-        for s in self._subs:
-            lv.append(ListItem(Static(_plain(f"{s['name']}  ({s['id']})"))))
-        self.query_one(ContentSwitcher).current = "step-subscription"
+    # ── step-firewall ───────────────────────────────────────────────────────
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        match event.button.id:
-            case "btn-back-loading":
-                self.app.pop_screen()
-            case "btn-back-sub":
-                self.app.pop_screen()
-            case "btn-next-sub":
-                self._go_subscription()
-            case "btn-back-fw":
-                self._scan_gen += 1  # a scan still running must not touch the UI
-                self.query_one(ContentSwitcher).current = "step-subscription"
-            case "btn-next-fw":
-                self._go_firewall()
-            case "btn-back-naming":
-                self.query_one(ContentSwitcher).current = "step-firewall"
-            case "btn-next-naming":
-                self._go_naming()
-            case "btn-back-summary":
-                self.query_one(ContentSwitcher).current = "step-naming"
-            case "btn-deploy":
-                self._start_deploy()
-            case "btn-back-progress":
-                self.query_one(ContentSwitcher).current = "step-summary"
-            case "btn-continue-progress":
-                self.app.exit(True)
+    async def _apply_fw_filter(self, query: str) -> None:
+        self._fw_filtered = [
+            fw for fw in self._firewalls
+            if _matches(query, fw["name"], fw["rg"], fw["location"], fw.get("sub_name", ""))
+        ]
+        lv = self.query_one("#fw-list", ListView)
+        await lv.clear()
+        await lv.extend(
+            ListItem(Static(_plain(
+                f"{fw['name']}  (rg: {fw['rg']}, {fw['location']}, sub: {fw.get('sub_name', '')})"
+            )))
+            for fw in self._fw_filtered
+        )
+        lv.index = 0 if self._fw_filtered else None
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "inp-fw-filter":
+            event.stop()
+            self.query_one("#lbl-fw-error", Label).display = False
+            await self._apply_fw_filter(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
-        if self.query_one(ContentSwitcher).current == "step-naming":
-            button = self.query_one("#btn-next-naming", Button)
-            if button.is_on_screen and not button.disabled:
-                button.press()
+        if event.input.id == "inp-fw-filter":
+            self._press_if_usable("btn-next-fw")
 
-    def _go_subscription(self) -> None:
-        lv = self.query_one("#sub-list", ListView)
-        if lv.index is None:
-            return
-        idx = lv.index
-        self._target_sub = self._subs[idx]["id"]
-        self._target_sub_name = self._subs[idx]["name"]
-        self._reset_firewall_step()
-        self.query_one(ContentSwitcher).current = "step-firewall"
-        self._scan_gen += 1
-        self._scan_firewalls(self._scan_gen)
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if event.list_view.id == "fw-list":
+            event.stop()
+            self._go_firewall()
 
-    def _reset_firewall_step(self) -> None:
-        """Forget the previous subscription's firewalls before a new scan."""
-        self._firewalls = []
-        lv = self.query_one("#fw-list", ListView)
-        lv.clear()
-        lv.display = False
-        scan_log = self.query_one("#fw-scan-log", RichLog)
-        scan_log.clear()
-        scan_log.display = True
-        self.query_one("#lbl-fw-error", Label).display = False
-        self.query_one("#fw-spinner", LoadingIndicator).display = True
-
-    def _scan_is_current(self, gen: int) -> bool:
-        return gen == self._scan_gen and self.query_one(ContentSwitcher).current == "step-firewall"
-
-    def _firewall_error(self, message: str) -> None:
+    def _fw_error(self, message: str) -> None:
         err = self.query_one("#lbl-fw-error", Label)
         err.update(_plain(message))
         err.display = True
-        self.query_one("#fw-spinner", LoadingIndicator).display = False
-
-    @work(exclusive=True, group="fw-scan")
-    async def _scan_firewalls(self, gen: int) -> None:
-        log = self.query_one("#fw-scan-log", RichLog)
-
-        def _write(line: str) -> None:
-            if self._scan_is_current(gen):
-                log.write(line)
-
-        try:
-            fws = await scan_firewalls(self._target_sub, self._target_sub_name, _write)
-        except Exception as exc:
-            if self._scan_is_current(gen):
-                self._firewall_error(str(exc))
-            return
-        if not self._scan_is_current(gen):
-            return
-        if not fws:
-            self._firewall_error(
-                "No Azure Firewalls found in this subscription.\n"
-                "Deployment requires an existing firewall to determine the region."
-            )
-            return
-        self._firewalls = fws
-        self._populate_firewall_list(fws)
-
-    def _populate_firewall_list(self, fws: list) -> None:
-        lv = self.query_one("#fw-list", ListView)
-        self.query_one("#fw-spinner", LoadingIndicator).display = False
-        # The scan log only matters while scanning or on failure; hiding it
-        # keeps the list and buttons on screen on small terminals.
-        self.query_one("#fw-scan-log", RichLog).display = False
-        for fw in fws:
-            lv.append(ListItem(Static(_plain(
-                f"{fw['name']}  (rg: {fw['rg']}, location: {fw['location']})"
-            ))))
-        lv.display = True
 
     def _go_firewall(self) -> None:
         lv = self.query_one("#fw-list", ListView)
-        if lv.index is None:
+        if lv.index is None or not 0 <= lv.index < len(self._fw_filtered):
+            self._fw_error(
+                "Please select a firewall from the list."
+                if self._fw_filtered else "No firewall matches the filter."
+            )
             return
-        idx = lv.index
-        self._selected_fw = self._firewalls[idx]
-        self._location = self._selected_fw["location"]
+        self.query_one("#lbl-fw-error", Label).display = False
+        self._run_choose_firewall(self._fw_filtered[lv.index])
 
-        loc_abbr = location_short(self._location)
-        rg_default = self._selected_fw["rg"]
-        ns_default = f"ehns-fwlogs-{loc_abbr}-001"
+    @work(exclusive=True, group="fw-select")
+    async def _run_choose_firewall(self, fw: dict) -> None:
+        button = self.query_one("#btn-next-fw", Button)
+        button.disabled = True
+        try:
+            await self._choose_firewall(fw, self.query_one("#deploy-log", RichLog))
+        finally:
+            button.disabled = False
 
-        self.query_one("#inp-rg", Input).value = rg_default
-        self.query_one("#inp-ns-deploy", Input).value = ns_default
-        self.query_one(ContentSwitcher).current = "step-naming"
+    async def _choose_firewall(self, fw: dict, log: RichLog) -> None:
+        """Remember *fw*, read its diagnostic settings, then show either the
+        existing-stream shortcut or the configure step."""
+        try:
+            diag = await list_firewall_diagnostics(fw["id"])
+        except Exception as exc:
+            log.write(f"[yellow]![/] Could not read diagnostic settings: {_log_safe(cli_error_text(exc))}")
+            diag = FirewallDiagnostics(count=0, setting_names=(), event_hub_streams=())
+        self._selected_fw = fw
+        self._fw_diag = diag
+        self._set_names_from_firewall(fw)
+        self._reset_options()
+        self._existing_streams = [s for s in diag.event_hub_streams if s.event_hub]
+        if self._existing_streams:
+            self._showed_existing_diag = True
+            await self._populate_existing_diag()
+            self.query_one(ContentSwitcher).current = "step-existing-diag"
+            self.query_one("#btn-connect-existing", Button).focus()
+            return
+        self._showed_existing_diag = False
+        self._enter_configure()
 
-    def _go_naming(self) -> None:
-        rg = self.query_one("#inp-rg", Input).value.strip()
-        ns = self.query_one("#inp-ns-deploy", Input).value.strip()
-        eh_name = self.query_one("#inp-eh-name", Input).value.strip()
-        listen_rule = self.query_one("#inp-listen-rule", Input).value.strip()
-        send_rule = self.query_one("#inp-send-rule", Input).value.strip()
-        diag_name = self.query_one("#inp-diag-name", Input).value.strip()
-        err = self.query_one("#lbl-naming-error", Label)
-        err.display = False
+    # ── step-existing-diag ─────────────────────────────────────────────────
 
-        if not rg or not ns or not eh_name or not listen_rule or not send_rule or not diag_name:
-            err.update("All fields are required.")
-            err.display = True
+    async def _populate_existing_diag(self) -> None:
+        fw_name = self._selected_fw["name"]
+        streams = self._existing_streams
+        lv = self.query_one("#existing-diag-list", ListView)
+        await lv.clear()
+        if len(streams) == 1:
+            s = streams[0]
+            text = (
+                f"Firewall {fw_name} already streams its logs to Event Hub\n"
+                f"{s.namespace}/{s.event_hub} (diagnostic setting '{s.setting_name}').\n\n"
+                "Connect the viewer to it instead of deploying a new one?"
+            )
+            lv.display = False
+        else:
+            text = (
+                f"Firewall {fw_name} already streams its logs to {len(streams)} Event Hubs.\n"
+                "Pick one to connect to, or deploy a new one anyway:"
+            )
+            await lv.extend(
+                ListItem(Static(_plain(f"{s.namespace}/{s.event_hub}  (setting: {s.setting_name})")))
+                for s in streams
+            )
+            lv.index = 0
+            lv.display = True
+        self.query_one("#existing-diag-text", Static).update(_plain(text))
+
+    def _selected_stream(self) -> ExistingEventHubDiag:
+        lv = self.query_one("#existing-diag-list", ListView)
+        idx = lv.index if lv.display and lv.index is not None else 0
+        return self._existing_streams[min(idx, len(self._existing_streams) - 1)]
+
+    @work(exclusive=True)
+    async def _connect_existing(self, stream: ExistingEventHubDiag) -> None:
+        choice = await self.app.push_screen_wait(ConnectOptionsScreen())
+        if choice is None:
+            return
+        auth_method, policy_context = choice
+        if auth_method == "entra":
+            write_env_entra(
+                self._wizard_app.env_file, _fqdn(stream.namespace), stream.event_hub,
+                policy_context=policy_context,
+            )
+            self.app.exit(True)
             return
 
-        self._rg = rg
-        self._ns = ns
-        self._eh_name = eh_name
-        self._listen_rule = listen_rule
-        self._send_rule = send_rule
-        self._diag_name = diag_name
+        log = self._show_progress("step-existing-diag", "Configuring SAS authorization rule…")
+        rule_name = LISTEN_RULE_DEFAULT
 
-        self._pick_auth_and_advance()
+        async def _confirm_create() -> bool:
+            return await self.app.push_screen_wait(
+                ConfirmCreateRuleScreen(rule_name=rule_name, namespace=stream.namespace, event_hub=stream.event_hub)
+            )
+
+        try:
+            conn_str = await resolve_sas_conn_str(
+                stream.sub_id, stream.rg, stream.namespace, stream.event_hub,
+                rule_name, log.write, _confirm_create,
+            )
+        except Exception as exc:
+            log.write(f"[red]✗[/] Failed to configure auth rule: {_log_safe(cli_error_text(exc))}")
+            self._deploy_stopped(allow_back=True)
+            return
+        if not conn_str:
+            self.query_one(ContentSwitcher).current = "step-existing-diag"
+            return
+        try:
+            write_env(self._wizard_app.env_file, conn_str, policy_context=policy_context)
+        except Exception as exc:
+            log.write(f"[red]✗[/] Writing .env failed: {_log_safe(exc)}")
+            self._deploy_stopped(allow_back=True)
+            return
+        log.write("[green]✓[/] .env written — setup complete!")
+        self.app.exit(True)
+
+    # ── step-configure ──────────────────────────────────────────────────────
+
+    def _set_names_from_firewall(self, fw: dict) -> None:
+        self._target_sub = fw.get("sub_id", "")
+        self._target_sub_name = fw.get("sub_name", "")
+        self._location = fw.get("location", "")
+        self._rg = fw.get("rg", "")
+        self._ns = default_namespace_name(self._location) if self._location else ""
+        self._eh_name = EVENT_HUB_DEFAULT
+        self._listen_rule = LISTEN_RULE_DEFAULT
+        self._send_rule = SEND_RULE_DEFAULT
+        self._diag_name = DIAG_NAME_DEFAULT
+
+    def _reset_options(self) -> None:
+        """Default auth method and options for a newly selected firewall."""
+        self._auth_method = "entra"
+        self._policy_context = True
+        self._include_flow_logs = False
+        self.query_one("#opt-deploy-entra", RadioButton).value = True
+        self.query_one("#chk-deploy-context", Checkbox).value = True
+        self.query_one("#chk-deploy-flow-logs", Checkbox).value = False
+
+    def _enter_configure(self) -> None:
+        """Show the configure step (summary, auth method and options)."""
+        self.query_one("#lbl-configure-error", Label).display = False
+        self._refresh_summary()
+        self.query_one(ContentSwitcher).current = "step-configure"
+        self.query_one("#btn-deploy", Button).focus()
 
     def _using_existing_rg(self) -> bool:
         return bool(self._selected_fw) and self._rg.lower() == self._selected_fw["rg"].lower()
 
-    @work(exclusive=True)
-    async def _pick_auth_and_advance(self) -> None:
-        choice = await self._ask_auth_and_context()
-        if choice is None:
-            return
-        auth_method, policy_context = choice
-        self._auth_method = auth_method
-        self._policy_context = policy_context
-        auth_label = (
-            "Entra ID" if auth_method == "entra" else "SAS connection string"
-        )
+    def _updates_existing_diag(self) -> bool:
+        return self._diag_name.lower() in [name.lower() for name in self._fw_diag.setting_names]
+
+    def _refresh_summary(self) -> None:
+        fw_name = self._selected_fw.get("name", "")
         rows = [
             f"Subscription  : {self._target_sub_name}",
-            f"Firewall      : {self._selected_fw['name']} → diagnostics will be configured",
+            f"Firewall      : {fw_name} → diagnostics will be configured",
             f"Location      : {self._location}",
-            f"Resource group: {self._rg}"
-            + (" → using existing" if self._using_existing_rg() else ""),
-            f"EH Namespace  : {self._ns}",
+            f"Resource group: {self._rg}" + (" → using existing" if self._using_existing_rg() else ""),
+            f"Namespace     : {self._ns}",
             f"Event Hub     : {self._eh_name}",
-            f"Auth method   : {auth_label}",
+            "Tier          : Basic (1 TU, 24h retention, ~$10/mo)",
         ]
-        if auth_method == "sas":
+        if self._auth_method == "sas":
             rows.append(f"Listen rule   : {self._listen_rule}")
         rows += [
             f"Send rule     : {self._send_rule}",
             f"Diag setting  : {self._diag_name}",
-            f"Policy context: {'on (ARM reads, cache)' if self._policy_context else 'off'}",
         ]
         self.query_one("#summary-text", Static).update(_plain("\n".join(rows)))
-        self.query_one(ContentSwitcher).current = "step-summary"
 
-    def _start_deploy(self) -> None:
-        self.query_one("#progress-log", RichLog).clear()
+        updates = self._updates_existing_diag()
+        warn = self.query_one("#lbl-diag-limit-warn", Label)
+        if self._fw_diag.count >= DIAG_SETTINGS_LIMIT and not updates:
+            warn.update(_plain(
+                f"! {fw_name} already has {self._fw_diag.count}/{DIAG_SETTINGS_LIMIT} diagnostic "
+                "settings (Azure limit). Remove one first, or reuse an existing setting name "
+                "via Customize names…"
+            ))
+            warn.display = True
+        else:
+            warn.display = False
+        note = self.query_one("#lbl-diag-update-note", Label)
+        if updates:
+            note.update(_plain(
+                f"The existing diagnostic setting '{self._diag_name}' on {fw_name} will be updated."
+            ))
+            note.display = True
+        else:
+            note.display = False
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        if event.radio_set.id == "deploy-auth-radio":
+            event.stop()
+            self._auth_method = "sas" if event.pressed.id == "opt-deploy-sas" else "entra"
+            self._refresh_summary()
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        match event.checkbox.id:
+            case "chk-deploy-context":
+                self._policy_context = event.value
+            case "chk-deploy-flow-logs":
+                self._include_flow_logs = event.value
+
+    def _name_values(self) -> dict[str, str]:
+        return {
+            "rg": self._rg,
+            "ns": self._ns,
+            "eh_name": self._eh_name,
+            "listen_rule": self._listen_rule,
+            "send_rule": self._send_rule,
+            "diag_name": self._diag_name,
+        }
+
+    def _apply_names(self, values: dict[str, str] | None) -> None:
+        if values is None:
+            return
+        self._rg = values["rg"]
+        self._ns = values["ns"]
+        self._eh_name = values["eh_name"]
+        self._listen_rule = values["listen_rule"]
+        self._send_rule = values["send_rule"]
+        self._diag_name = values["diag_name"]
+        self.query_one("#lbl-configure-error", Label).display = False
+        self._refresh_summary()
+
+    def _configure_error(self, message: str) -> None:
+        err = self.query_one("#lbl-configure-error", Label)
+        err.update(_plain(message))
+        err.display = True
+
+    def _back_from_configure(self) -> None:
+        if self._showed_existing_diag:
+            self.query_one(ContentSwitcher).current = "step-existing-diag"
+        elif not self._auto_selected_fw:
+            self.query_one(ContentSwitcher).current = "step-firewall"
+        else:
+            self.app.pop_screen()
+
+    def _back_from_existing(self) -> None:
+        if self._auto_selected_fw:
+            self.app.pop_screen()
+        else:
+            self.query_one(ContentSwitcher).current = "step-firewall"
+
+    @work(exclusive=True, group="precheck")
+    async def _precheck_and_deploy(self) -> None:
+        self.query_one("#lbl-configure-error", Label).display = False
+        ns_error = validate_namespace_name(self._ns)
+        if ns_error:
+            self._configure_error(ns_error)
+            return
+        button = self.query_one("#btn-deploy", Button)
+        button.disabled = True
+        try:
+            available, reason = await check_namespace_available(self._target_sub, self._ns)
+        except Exception as exc:
+            available, reason = False, f"Could not check the namespace name: {cli_error_text(exc)}"
+        finally:
+            button.disabled = False
+        if not available:
+            self._configure_error(reason or f"The namespace name '{self._ns}' is not available.")
+            return
+        self._show_progress("step-configure", "Deploying…")
+        self._run_deploy()
+
+    # ── step-progress ───────────────────────────────────────────────────────
+
+    def _show_progress(self, origin: str, status: str) -> RichLog:
+        self._progress_origin = origin
+        self.query_one("#lbl-progress-status", Static).update(status)
+        log = self.query_one("#progress-log", RichLog)
+        log.clear()
         self.query_one("#progress-spinner", LoadingIndicator).display = True
         self.query_one("#btn-continue-progress", Button).display = False
         self.query_one("#btn-back-progress", Button).disabled = True
         self.query_one(ContentSwitcher).current = "step-progress"
-        self._run_deploy()
+        return log
 
     def _deploy_stopped(self, *, allow_back: bool) -> None:
         self.query_one("#progress-spinner", LoadingIndicator).display = False
@@ -898,6 +1246,7 @@ class DeployNewScreen(_WizardScreen):
                 current_user_id=self._current_user_id,
                 using_existing_rg=self._using_existing_rg(),
                 log=log.write,
+                include_flow_logs=self._include_flow_logs,
                 warnings=warnings,
             )
         except Exception as exc:
@@ -909,7 +1258,7 @@ class DeployNewScreen(_WizardScreen):
             if self._auth_method == "entra":
                 write_env_entra(
                     self._wizard_app.env_file,
-                    f"{self._ns}.servicebus.windows.net",
+                    _fqdn(self._ns),
                     self._eh_name,
                     policy_context=self._policy_context,
                 )
@@ -936,3 +1285,31 @@ class DeployNewScreen(_WizardScreen):
         button = self.query_one("#btn-continue-progress", Button)
         button.display = True
         button.focus()
+
+    # ── buttons ─────────────────────────────────────────────────────────────
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        match event.button.id:
+            case "btn-back-loading" | "btn-back-fw":
+                self.app.pop_screen()
+            case "btn-next-fw":
+                self._go_firewall()
+            case "btn-back-existing":
+                self._back_from_existing()
+            case "btn-deploy-anyway":
+                self._enter_configure()
+            case "btn-connect-existing":
+                self._connect_existing(self._selected_stream())
+            case "btn-back-configure":
+                self._back_from_configure()
+            case "btn-customize-names":
+                self.app.push_screen(
+                    CustomizeNamesScreen(self._name_values(), auth_method=self._auth_method),
+                    callback=self._apply_names,
+                )
+            case "btn-deploy":
+                self._precheck_and_deploy()
+            case "btn-back-progress":
+                self.query_one(ContentSwitcher).current = self._progress_origin
+            case "btn-continue-progress":
+                self.app.exit(True)

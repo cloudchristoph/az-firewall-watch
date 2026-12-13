@@ -210,9 +210,10 @@ Windows:
 .\az-firewall-watch.exe --reconfigure
 ```
 
-The wizard asks up to three questions, one per step: which Event Hub to use, how
-to authenticate against it, and whether the viewer may read policy context from
-Azure. The authentication step is skipped where the path already implies it.
+The wizard walks you through choosing (or deploying) an Event Hub, picking an
+authentication method, and deciding whether the viewer may read policy context
+from Azure. Where choices belong together, they appear on a single screen rather
+than separate modals.
 
 ### Step 1: Pick an Event Hub
 
@@ -220,18 +221,24 @@ The first screen is a single list of four options, grouped into hubs that alread
 exist and one the wizard builds for you:
 
 <!-- markdownlint-disable MD060 -->
-| Option                                            | What it does                                                                                            | Azure CLI |
-| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | --------- |
-| **Discover Event Hub automatically**              | Lists your subscriptions, namespaces and hubs so you can pick one from a menu                             | yes       |
-| **Enter existing Event Hub data**                 | Type namespace and hub name yourself, handy when your identity can read the hub but not list resources    | no        |
-| **Paste SAS connection string**                   | Paste a full `Endpoint=sb://…;EntityPath=…` string, written verbatim to `.env`                            | no        |
-| **Deploy new Event Hub and Diagnostics settings** | Creates a Basic-tier namespace with a `firewall-logs` hub and points your firewall's Diagnostic Settings at it, using exactly the categories the viewer displays | yes       |
+| Option                                         | What it does                                                                                                                                                  | Azure CLI |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| **Discover Event Hub automatically**           | Lists Event Hubs across your subscriptions (with a live filter box) so you can pick one from a menu                                                           | yes       |
+| **Enter existing Event Hub (Entra ID)**        | Type a namespace (short name or full FQDN, including sovereign clouds) and hub name yourself; handy when your identity can read the hub but not list resources | no        |
+| **Paste SAS connection string**                | Paste a full `Endpoint=sb://…;EntityPath=…` string, written verbatim to `.env`                                                                                | no        |
+| **Deploy new Event Hub for an Azure Firewall** | Finds your firewalls across subscriptions, checks whether one already streams to an Event Hub, and otherwise creates a Basic-tier namespace with a `firewall-logs` hub and Diagnostic Settings | yes       |
 <!-- markdownlint-enable MD060 -->
 
 The deploy option is the only one that changes anything in Azure. It needs rights
 to create the namespace and to update Diagnostic Settings on the firewall (see
-[required Azure permissions](configuration.md#required-azure-permissions)), and
-once it finishes it can take 10 to 15 minutes before the first events arrive in
+[required Azure permissions](configuration.md#required-azure-permissions)). If
+only one firewall is found across your subscriptions it is selected automatically;
+if the firewall already has a diagnostic setting streaming to an Event Hub, the
+wizard offers to connect to it directly instead of deploying a second one.
+Otherwise a single review screen shows the generated defaults (with an optional
+*Customize names…* dialog), the tier (`Basic`, `~$10/mo`), authentication method,
+policy context, and an opt-in checkbox for high-volume `FlowTrace`/`FatFlow` logs.
+Once deployed, it can take 10 to 15 minutes before the first events arrive in
 the hub.
 
 > [!NOTE]
@@ -241,10 +248,12 @@ the hub.
 > Event Hub manually or via IaC to match your policies instead, then come back and
 > connect it with *Discover* or *Enter existing*.
 
-### Step 2: Authentication method
+### Step 2: Authentication and policy context
 
-After picking a hub with Discover or Deploy new, a follow-up screen asks **how**
-to authenticate against it:
+For **Discover** (and when connecting to an existing stream found on a firewall),
+a single **Connection options** dialog asks both **how** to authenticate and
+whether **policy context** should be enabled. For **Deploy new**, both options
+live directly on the configure & review screen.
 
 - **Entra ID** *(recommended)*: passwordless auth via your Azure CLI login
   (`az login`), managed identity, environment credentials, and so on. Nothing secret is written
@@ -253,10 +262,18 @@ to authenticate against it:
   and the *Deploy new* path attempts to assign it automatically.
 - **SAS auth rule**: looks for a reusable Listen-only authorization rule on the
   hub; if none exists you are asked to confirm the creation of a new one before
-  the connection string is written to `.env`.
+  the connection string is written to `.env`. When a discovered namespace has
+  `disableLocalAuth` enabled, SAS is disabled automatically.
+- **Policy context** *(on by default)*: lets the viewer read the firewall, its
+  policy and IP groups via Azure Resource Manager, saved as `POLICY_CONTEXT=on|off`.
+  Disable it if the viewer must not touch anything beyond the Event Hub (Logs tab
+  only, no ARM requests, no Azure CLI token and no cache file).
+  → [What policy context gives you](policy-context.md), and how to change the
+  decision later.
 
-The *Enter existing* path skips this screen and always uses Entra ID; the *Paste
-connection string* path skips it too, since SAS is already implied.
+The *Enter existing (Entra ID)* and *Paste SAS connection string* paths already
+imply the authentication method, so they only show the policy-context prompt
+before writing `.env`.
 
 > [!CAUTION]
 > SAS keys are powerful secrets that grant access to your Event Hub. If you choose
@@ -265,18 +282,6 @@ connection string* path skips it too, since SAS is already implied.
 >
 > Never commit your `.env` file to source control or share it with unauthorized
 > parties.
-
-### Step 3: Policy context
-
-Right before `.env` is written, every wizard path asks whether the viewer may read
-the firewall, its policy and IP groups via Azure Resource Manager. It is **on by
-default** and saved as `POLICY_CONTEXT=on|off`.
-
-Choose *Disable* if the viewer must not touch anything beyond the Event Hub. You
-then get the Logs tab only, no ARM requests, no Azure CLI token and no cache file.
-
-→ [What policy context gives you](policy-context.md), and how to change the
-decision later.
 
 ## When the wizard is done
 

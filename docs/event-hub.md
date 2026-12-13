@@ -27,17 +27,18 @@ you build it yourself.
 
 The viewer parses both the structured (`AZFW*`) and the legacy (`AzureFirewall*`)
 categories, see [Log categories](log-categories.md). When the wizard creates a
-diagnostic setting, it enables exactly these nine:
+diagnostic setting, it enables these seven structured categories by default:
 
 ```text
 AZFWNetworkRule          AZFWApplicationRule     AZFWNatRule
 AZFWThreatIntel          AZFWIdpsSignature       AZFWDnsQuery
-AZFWFqdnResolveFailure   AZFWFlowTrace           AZFWFatFlow
+AZFWFqdnResolveFailure
 ```
 
-Deliberately left out: the three `*Aggregation` categories (Policy Analytics) and
-`AZFWDnsAdditional`. The viewer does not display them, so they would only add
-Event Hub volume and cost.
+`AZFWFlowTrace` and `AZFWFatFlow` are opt-in in the wizard because they can
+produce high log volume; enable them when troubleshooting. Deliberately left out:
+the three `*Aggregation` categories (Policy Analytics) and `AZFWDnsAdditional`.
+The viewer does not display them, so they would only add Event Hub volume and cost.
 
 If you create the diagnostic setting yourself, point it at your hub (the wizard's
 own deployment names it `firewall-logs`) and pick the same categories.

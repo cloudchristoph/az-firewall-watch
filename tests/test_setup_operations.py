@@ -28,21 +28,24 @@ class FakeAz:
         self.rules: list[tuple[tuple[str, ...], Any]] = []
         self.calls: list[tuple[str, ...]] = []
 
-    def on(self, *prefix: str, result: Any = "", rc: int = 0) -> FakeAz:
-        self.rules.append((prefix, (rc, result)))
+    def on(self, *prefix: str, result: Any = "", rc: int = 0, err: str = "") -> FakeAz:
+        self.rules.append((prefix, (rc, result, err)))
         return self
 
     async def __call__(self, *args: str, capture: bool = True, check: bool = False):
         self.calls.append(args)
-        rc, out = 0, ""
-        for prefix, (r, o) in self.rules:
+        rc, out, err = 0, "", ""
+        for prefix, entry in self.rules:
             if args[: len(prefix)] == prefix:
-                rc, out = r, o
+                if len(entry) == 3:
+                    rc, out, err = entry
+                else:
+                    rc, out = entry
                 break
         stdout = out if isinstance(out, str) else json.dumps(out)
         if check and rc != 0:
-            raise subprocess.CalledProcessError(rc, ["az", *args], output=stdout, stderr="fail")
-        return subprocess.CompletedProcess(["az", *args], rc, stdout=stdout, stderr="")
+            raise subprocess.CalledProcessError(rc, ["az", *args], output=stdout, stderr=err or "fail")
+        return subprocess.CompletedProcess(["az", *args], rc, stdout=stdout, stderr=err)
 
     def called(self, *prefix: str) -> list[tuple[str, ...]]:
         return [c for c in self.calls if c[: len(prefix)] == prefix]
@@ -143,9 +146,34 @@ async def test_list_subscriptions(az, log):
     assert any("Found 2 subscription" in line for line in log)
 
 
-async def test_list_subscriptions_on_error_is_empty(az, log):
-    az.on("account", "list", rc=1)
-    assert await ops.list_subscriptions(_logger(log)) == []
+async def test_ensure_login_relogins_when_token_expired(az, log, monkeypatch):
+    az.on("version", result="2.70.0\n")
+    az.on("account", "show", result="me@example.com\n")
+    az.on("account", "get-access-token", rc=1, err="ERROR: AADSTS700082: refresh token expired\n")
+    az.on("ad", "signed-in-user", "show", result="oid-123\n")
+    login_cmds: list[list[str]] = []
+
+    def _run(cmd, check=False):
+        login_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(ops.subprocess, "run", _run)
+    suspended: list[bool] = []
+
+    class _Suspend:
+        def __enter__(self): suspended.append(True)
+        def __exit__(self, *a): return False
+
+    user, oid = await ops.cli_ensure_login(_logger(log), lambda: _Suspend())
+    assert (user, oid) == ("me@example.com", "oid-123")
+    assert login_cmds == [["/usr/bin/az", "login"]]
+    assert suspended == [True]
+
+
+async def test_list_subscriptions_on_error_raises(az, log):
+    az.on("account", "list", rc=1, err="ERROR: Please run 'az login'\n")
+    with pytest.raises(RuntimeError, match="Please run 'az login'"):
+        await ops.list_subscriptions(_logger(log))
 
 
 async def test_scan_event_hubs_across_subscriptions(az, log):
@@ -176,9 +204,16 @@ async def test_scan_firewalls(az, log):
     assert fws == [FW]
 
 
-async def test_scan_firewalls_on_error_is_empty(az, log):
-    az.on("network", "firewall", "list", rc=1)
-    assert await ops.scan_firewalls("s1", "Sub One", _logger(log)) == []
+async def test_scan_event_hubs_raises_when_all_subscriptions_fail(az, log):
+    az.on("eventhubs", "namespace", "list", rc=1, err="ERROR: (AuthorizationFailed) denied\n")
+    with pytest.raises(RuntimeError, match="denied"):
+        await ops.scan_event_hubs([{"id": "s1", "name": "[bold]Sub One"}], _logger(log))
+
+
+async def test_scan_firewalls_on_error_raises(az, log):
+    az.on("network", "firewall", "list", rc=1, err="ERROR: (AuthorizationFailed) cannot list\n")
+    with pytest.raises(RuntimeError, match="cannot list"):
+        await ops.scan_firewalls("s1", "Sub One", _logger(log))
 
 
 # ── SAS resolution ───────────────────────────────────────────────────────────
@@ -444,6 +479,26 @@ async def test_deploy_diagnostics_failure_logs_manual_instructions(az, log, no_s
     _deploy_rules(az).on("monitor", "diagnostic-settings", "create", rc=1)
     await ops.deploy_new_hub(log=_logger(log), **_deploy_kwargs())
     assert any("Configure manually" in line for line in log)
+
+
+async def test_deploy_reuses_other_existing_resource_group(az, log, no_sleep):
+    _deploy_rules(az)
+    az.on("group", "exists", result="true\n")
+    await ops.deploy_new_hub(log=_logger(log), **_deploy_kwargs(rg="rg-other", using_existing_rg=False))
+    assert az.called("group", "create") == []
+    assert any("Using existing resource group 'rg-other'" in line for line in log)
+
+
+async def test_deploy_warnings_and_role_exists(az, log, no_sleep):
+    _deploy_rules(az)
+    az.on("monitor", "diagnostic-settings", "create", rc=1, err="ERROR: limit of 5 settings\n")
+    az.on("role", "assignment", "create", rc=1, err="ERROR: (RoleAssignmentExists) already exists\n")
+    warnings: list[str] = []
+    await ops.deploy_new_hub(log=_logger(log), warnings=warnings, **_deploy_kwargs(auth_method="entra"))
+    assert len(warnings) == 1
+    assert "Diagnostic settings" in warnings[0]
+    assert any("limit of 5 settings" in line for line in log)
+    assert any("Data Receiver role already assigned" in line for line in log)
 
 
 async def test_deploy_namespace_failure_raises(az, log, no_sleep):

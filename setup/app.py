@@ -24,6 +24,7 @@ class WizardApp(App[bool]):
     .wiz-box {
         width: 72;
         height: auto;
+        max-height: 92%;
         background: $surface;
         border: thick $primary;
         padding: 1 2;
@@ -72,12 +73,22 @@ class WizardApp(App[bool]):
         border: solid $primary-darken-2;
         margin-bottom: 1;
     }
-    #scan-log {
+    #scan-log, #fw-scan-log {
         height: 5;
     }
     LoadingIndicator {
         height: 1;
         margin-bottom: 1;
+    }
+    /* Scrollable bodies: sized against the viewport so the buttons below stay
+       on screen down to 80x24 (an fr max-height ignores the sibling rows). */
+    #naming-fields {
+        height: auto;
+        max-height: 35vh;
+    }
+    #context-info {
+        height: auto;
+        max-height: 30vh;
     }
     ListView {
         height: 7;

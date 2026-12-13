@@ -60,6 +60,69 @@ def test_empty_values_do_not_count(tmp_path: Path):
     assert has_entra_config(env) is False
 
 
+@pytest.mark.parametrize("empty", ['""', "''"])
+def test_quoted_empty_values_do_not_count(tmp_path: Path, empty: str):
+    env = tmp_path / ".env"
+    env.write_text(
+        f"EVENT_HUB_CONNECTION_STRING={empty}\n"
+        f"EVENT_HUB_NAMESPACE=ns.servicebus.windows.net\n"
+        f"EVENT_HUB_NAME={empty}\n",
+        encoding="utf-8",
+    )
+    assert get_existing_conn_str(env) is None
+    assert has_entra_config(env) is False
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_quoted_non_empty_values_are_accepted(tmp_path: Path, quote: str):
+    env = tmp_path / ".env"
+    env.write_text(f"EVENT_HUB_CONNECTION_STRING={quote}{CONN}{quote}\n", encoding="utf-8")
+    assert get_existing_conn_str(env) == CONN
+
+    env.write_text(
+        f"EVENT_HUB_NAMESPACE={quote}ns.servicebus.windows.net{quote}\n"
+        f"EVENT_HUB_NAME={quote}firewall-logs{quote}\n",
+        encoding="utf-8",
+    )
+    assert has_entra_config(env) is True
+
+
+@pytest.mark.parametrize("writer, args", [
+    (write_env, (CONN,)),
+    (write_env_entra, ("ns.servicebus.windows.net", "firewall-logs")),
+])
+def test_write_env_preserves_custom_hub_settings_and_update_check(tmp_path: Path, writer, args):
+    env = tmp_path / ".env"
+    env.write_text(
+        'EVENT_HUB_CONSUMER_GROUP="custom-group"\n'
+        "EVENT_HUB_START_POSITION=earliest\n"
+        "UPDATE_CHECK=off\n",
+        encoding="utf-8",
+    )
+    writer(env, *args)
+    text = env.read_text(encoding="utf-8")
+    assert "EVENT_HUB_CONSUMER_GROUP=custom-group\n" in text
+    assert "EVENT_HUB_START_POSITION=earliest\n" in text
+    assert "\nUPDATE_CHECK=off\n" in text
+
+
+@pytest.mark.parametrize("writer, args", [
+    (write_env, (CONN,)),
+    (write_env_entra, ("ns.servicebus.windows.net", "firewall-logs")),
+])
+def test_write_env_falls_back_to_defaults_when_quoted_empty(tmp_path: Path, writer, args):
+    env = tmp_path / ".env"
+    env.write_text(
+        'EVENT_HUB_CONSUMER_GROUP=""\n'
+        "EVENT_HUB_START_POSITION=''\n",
+        encoding="utf-8",
+    )
+    writer(env, *args)
+    text = env.read_text(encoding="utf-8")
+    assert "EVENT_HUB_CONSUMER_GROUP=$Default\n" in text
+    assert "EVENT_HUB_START_POSITION=latest\n" in text
+
+
 def test_entra_requires_both_namespace_and_name(tmp_path: Path):
     env = tmp_path / ".env"
     env.write_text("EVENT_HUB_NAMESPACE=ns.servicebus.windows.net\n", encoding="utf-8")

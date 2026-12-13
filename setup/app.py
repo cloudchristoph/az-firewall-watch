@@ -22,12 +22,17 @@ class WizardApp(App[bool]):
         align: center middle;
     }
     .wiz-box {
-        width: 72;
+        width: 76;
+        max-width: 96%;
         height: auto;
-        max-height: 92%;
+        max-height: 95%;
         background: $surface;
         border: thick $primary;
         padding: 1 2;
+    }
+    /* A Label is only as wide as its text; these carry sentences that must wrap. */
+    Label.wiz-info, Label.wiz-warn, Label.wiz-error {
+        width: 100%;
     }
     .wiz-title {
         text-style: bold;
@@ -80,23 +85,38 @@ class WizardApp(App[bool]):
         height: 1;
         margin-bottom: 1;
     }
+    /* Radio sets and checkboxes sit directly on the box: Textual's default tall
+       border would draw a heavy box inside the box and add two rows per widget.
+       The focused row is still highlighted by its label. */
+    .wiz-box RadioSet, .wiz-box RadioSet:focus,
+    .wiz-box ToggleButton, .wiz-box ToggleButton:focus {
+        border: none;
+        padding: 0;
+        background: transparent;
+        background-tint: transparent;
+    }
+    .wiz-box RadioSet, .wiz-box Checkbox {
+        width: 1fr;
+        height: auto;
+    }
     /* Scrollable bodies: sized against the viewport so the buttons below stay
-       on screen down to 80x24 (an fr max-height ignores the sibling rows). */
+       on screen down to 80x24 (an fr max-height ignores the sibling rows) and
+       so a normal terminal shows the whole body without a scrollbar. */
     #naming-fields {
         height: auto;
         max-height: 35vh;
     }
     #context-info {
         height: auto;
-        max-height: 30vh;
+        max-height: 55vh;
     }
     #connect-body {
         height: auto;
-        max-height: 45vh;
+        max-height: 55vh;
     }
     #configure-body {
         height: auto;
-        max-height: 40vh;
+        max-height: 60vh;
     }
     #configure-body .wiz-warn, #configure-body .wiz-info {
         margin-top: 1;
@@ -105,9 +125,8 @@ class WizardApp(App[bool]):
     #connect-body .wiz-section, #configure-body .wiz-section {
         margin-top: 1;
     }
-    #connect-body Checkbox, #configure-body Checkbox,
-    #connect-body RadioSet, #configure-body RadioSet {
-        width: 1fr;
+    .wiz-box .wiz-section:first-child {
+        margin-top: 0;
     }
     /* The configure step's option labels are long; the wider box keeps them
        on one line at 80 columns without clipping. */

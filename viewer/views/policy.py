@@ -259,10 +259,10 @@ class PolicyView(Static):
         return "\n".join([
             f"[b]{escape_markup(policy.name)}[/b]",
             "",
-            f"[dim]SKU[/]            {escape_markup(policy.sku_tier) or '-'}",
-            f"[dim]ThreatIntel[/]    {escape_markup(policy.threat_intel_mode) or '-'}",
-            f"[dim]Base policy[/]    {base}",
-            f"[dim]RCG count[/]      {rcg_count}",
+            f"[dim]SKU            [/]{escape_markup(policy.sku_tier) or '-'}",
+            f"[dim]ThreatIntel    [/]{escape_markup(policy.threat_intel_mode) or '-'}",
+            f"[dim]Base policy    [/]{base}",
+            f"[dim]RCG count      [/]{rcg_count}",
         ])
 
     @staticmethod

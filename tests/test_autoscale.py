@@ -84,7 +84,7 @@ def test_scaling_basic_sku_does_not_scale():
 
 def test_scaling_absent_is_service_default():
     assert _scaling_rows(_fw(autoscale_min=0, autoscale_max=0)) == [
-        _row("Scaling", "autoscaling", "service default, up to 20 capacity units")
+        _row("Scaling", "autoscaling", "default, up to 20 capacity units")
     ]
 
 
@@ -119,12 +119,13 @@ def test_scaling_min_above_max_is_flagged_not_trusted():
 # ── through FirewallView._instance: the row sits between Provisioning and
 #    Resource group ─────────────────────────────────────────────────────────
 
-def test_scaling_row_sits_between_provisioning_and_maintenance():
+def test_scaling_row_sits_between_sku_and_maintenance():
     fw = _fw(autoscale_min=5, autoscale_max=10)
     fw.provisioning_state = "Succeeded"
     rows = FirewallView._instance(fw, [])
     labels = [r.split("[/]", 1)[0].replace("[dim]", "").strip() for r in rows]
-    assert labels.index("Scaling") == labels.index("Provisioning") + 1
+    assert "Provisioning" not in labels
+    assert labels.index("Scaling") == labels.index("Zones") + 1
     assert labels.index("Scaling") == labels.index("Maintenance") - 1
     assert labels.index("Maintenance") < labels.index("Resource group")
     assert any("between 5 and 10 capacity units, prescaled" in r for r in rows)

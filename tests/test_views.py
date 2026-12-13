@@ -786,9 +786,9 @@ async def test_firewall_tab_shows_instance_networking_policy_and_logging(structu
         await pilot.pause()
         assert view.query_one("#fw-grid", Grid).display
         title = str(view.query_one("#fw-title", Static).content)
-        assert "fw-hub-gwc" in title and "Premium · AZFW_VNet · germanywestcentral" in title
+        assert "fw-hub-gwc" in title and "Premium · AZFW_VNet · zone-redundant (1, 2, 3) · germanywestcentral" in title
         instance = str(view.query_one("#fw-instance", Static).content)
-        assert "1, 2, 3" in instance and "Succeeded" in instance and "project=cclab" in instance
+        assert "1, 2, 3" in instance and "Provisioning" not in instance and "project=cclab" in instance
         assert _row("Fat flow logging", "on") in instance and "EnableFatFlowLogging" not in instance
         net = view.query_one("#fw-network", DataTable)
         rows = [[str(c) for c in net.get_row_at(i)] for i in range(net.row_count)]

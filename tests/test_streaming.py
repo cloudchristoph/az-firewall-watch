@@ -243,7 +243,7 @@ async def test_splash_and_waiting_banner_show_namespace_and_hub_but_never_the_ke
         banner_text = "\n".join(str(s.content) for s in banner.query(Static))
         banner_lines = banner_text.splitlines()
         assert "waiting for first event" in banner_lines[0]
-        assert banner_lines[1] == "Namespace: lab-ns.servicebus.windows.net  ·  Hub: firewall-logs"
+        assert banner_lines[1].split("  ·  ")[0] == "lab-ns.servicebus.windows.net / firewall-logs"
         assert "SECRET" not in banner_text
         assert app.query_one("#status", StatusBar).eh_detail == "waiting for events"
 
@@ -585,7 +585,8 @@ async def test_proactive_stopped_firewall_loads_context_and_updates_waiting_bann
         assert not isinstance(app.screen, ConnectingDialog)
         assert app.sub_title == "fw-lab-stopped"
         banner_text = "\n".join(str(s.content) for s in app.query_one("#waiting-banner").query(Static))
-        assert "fw-lab-stopped" in banner_text and "stopped (deallocated)" in banner_text
+        assert "fw-lab-stopped stopped — don't expect events" in banner_text
+        assert not app.query_one("#waiting-spinner").display
 
 
 async def test_live_event_overrides_proactive_firewall_id(monkeypatch, fake_client, firewall_id):

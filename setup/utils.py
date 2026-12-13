@@ -10,7 +10,9 @@ def find_az() -> str | None:
     return shutil.which("az") or shutil.which("az.cmd")
 
 
-def run_az(*args: str, capture: bool = True, check: bool = False) -> subprocess.CompletedProcess:
+def run_az(
+    *args: str, capture: bool = True, check: bool = False, timeout: float | None = 180.0,
+) -> subprocess.CompletedProcess:
     """Run an Azure CLI command synchronously."""
     az = find_az()
     if not az:
@@ -20,12 +22,15 @@ def run_az(*args: str, capture: bool = True, check: bool = False) -> subprocess.
         capture_output=capture,
         text=True,
         check=check,
+        timeout=timeout,
     )
 
 
-async def az_async(*args: str, capture: bool = True, check: bool = False):
+async def az_async(
+    *args: str, capture: bool = True, check: bool = False, timeout: float | None = 180.0,
+):
     """Run Azure CLI in a thread pool so the TUI stays responsive."""
-    return await asyncio.to_thread(run_az, *args, capture=capture, check=check)
+    return await asyncio.to_thread(run_az, *args, capture=capture, check=check, timeout=timeout)
 
 
 def cli_error_text(exc: BaseException) -> str:

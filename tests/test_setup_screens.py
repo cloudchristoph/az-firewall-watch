@@ -1729,6 +1729,7 @@ def _fully_visible(app, widget) -> bool:
     visible region (not clipped by a parent)."""
     region = widget.region
     screen = app.screen.region
+    geometry = app.screen.find_widget(widget)
     return (
         widget.display
         and region.height > 0
@@ -1736,6 +1737,9 @@ def _fully_visible(app, widget) -> bool:
         and region.bottom <= screen.bottom
         and region.right <= screen.right
         and widget.is_on_screen
+        # a parent that clips the widget (a box shorter than its content) leaves
+        # less visible than its region
+        and geometry.region.intersection(geometry.clip).size == region.size
     )
 
 
@@ -1786,6 +1790,159 @@ async def test_deploy_steps_buttons_visible_on_80x24(env_file, fake_ops, step, b
             s.query_one(ContentSwitcher).current = step
         await pilot.pause()
         _assert_buttons_visible(app, buttons, step)
+
+
+async def _settle(pilot) -> None:
+    """Let the box fit its scrollable body after a size or visibility change."""
+    await pilot.pause()
+    await pilot.pause()
+
+
+async def test_connect_options_sas_disabled_buttons_stay_visible_on_80x24(env_file):
+    """The tallest connect variant (extra SAS-disabled warning) still keeps both buttons in the box."""
+    app = WizardApp(env_file)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app.push_screen(ConnectOptionsScreen(sas_disabled=True))
+        await wait_until(pilot, lambda: isinstance(app.screen, ConnectOptionsScreen))
+        await _settle(pilot)
+        _assert_buttons_visible(app, ["#btn-back", "#btn-next"], "connect-sas-disabled")
+        assert app.screen.query_one("#connect-body").max_scroll_y > 0
+
+
+async def test_configure_error_line_keeps_buttons_visible_on_80x24(env_file, fake_ops):
+    app = WizardApp(env_file)
+    async with app.run_test(size=(80, 24)) as pilot:
+        s = await _open_deploy(app, pilot, "step-configure")
+        s._configure_error("Namespace name is already taken; pick another one via Customize names.")
+        await _settle(pilot)
+        assert _fully_visible(app, s.query_one("#lbl-configure-error", Label))
+        _assert_buttons_visible(app, ["#btn-back-configure", "#btn-customize-names", "#btn-deploy"], "configure")
+        s.query_one("#lbl-configure-error", Label).display = False
+        await _settle(pilot)
+        assert s.query_one("#configure-body").region.height > 9  # the freed row goes back to the body
+
+
+async def test_customize_names_error_line_keeps_buttons_visible_on_110x34(env_file, fake_ops):
+    app = WizardApp(env_file)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await _open_deploy(app, pilot, "step-configure")
+        await pilot.click("#btn-customize-names")
+        await wait_until(pilot, lambda: isinstance(app.screen, CustomizeNamesScreen))
+        app.screen.query_one("#inp-diag-name", Input).value = ""
+        await pilot.click("#btn-apply")
+        await _settle(pilot)
+        assert _fully_visible(app, app.screen.query_one("#lbl-naming-error", Label))
+        _assert_buttons_visible(app, ["#btn-cancel", "#btn-apply"], "customize-error")
+
+
+# ── 110x34 layout: nothing clipped, no needless scrollbar ────────────────────
+
+async def _open_connect(app, pilot, **kwargs):
+    await pilot.pause()
+    app.push_screen(ConnectOptionsScreen(**kwargs))
+    await wait_until(pilot, lambda: isinstance(app.screen, ConnectOptionsScreen))
+    await _settle(pilot)
+    return "#connect-body", ["#btn-back", "#btn-next"]
+
+
+async def _open_policy(app, pilot):
+    await pilot.pause()
+    app.push_screen(PolicyContextScreen())
+    await wait_until(pilot, lambda: isinstance(app.screen, PolicyContextScreen))
+    await _settle(pilot)
+    return "#context-info", ["#btn-back", "#btn-next"]
+
+
+async def _open_configure(app, pilot, *, sas: bool = False):
+    s = await _open_deploy(app, pilot, "step-configure")
+    if sas:
+        await _pick_radio(pilot, s, "#opt-deploy-sas")
+    await _settle(pilot)
+    return "#configure-body", ["#btn-back-configure", "#btn-customize-names", "#btn-deploy"]
+
+
+@pytest.mark.parametrize("size", [(110, 34), (120, 40)])
+@pytest.mark.parametrize("opener", [
+    lambda app, pilot: _open_connect(app, pilot),
+    lambda app, pilot: _open_connect(app, pilot, sas_disabled=True),
+    lambda app, pilot: _open_policy(app, pilot),
+    lambda app, pilot: _open_configure(app, pilot),
+    lambda app, pilot: _open_configure(app, pilot, sas=True),
+], ids=["connect", "connect-sas-disabled", "policy-context", "configure", "configure-sas"])
+async def test_option_screens_fit_without_scrollbar_on_normal_terminals(env_file, fake_ops, size, opener):
+    app = WizardApp(env_file)
+    async with app.run_test(size=size) as pilot:
+        body_id, buttons = await opener(app, pilot)
+        body = app.screen.query_one(body_id)
+        assert body.max_scroll_y == 0, (body_id, body.max_scroll_y)
+        assert not body.show_vertical_scrollbar
+        _assert_buttons_visible(app, buttons, body_id)
+
+
+async def test_configure_diag_limit_warning_fits_on_110x34(env_file, fake_ops):
+    fake_ops["diag"] = FirewallDiagnostics(count=5, setting_names=("a", "b", "c", "d", "e"), event_hub_streams=())
+    app = WizardApp(env_file)
+    async with app.run_test(size=(110, 34)) as pilot:
+        s = await _open_deploy(app, pilot, "step-configure")
+        await _settle(pilot)
+        assert s.query_one("#lbl-diag-limit-warn", Label).display
+        assert s.query_one("#configure-body").max_scroll_y == 0
+        _assert_buttons_visible(app, ["#btn-back-configure", "#btn-customize-names", "#btn-deploy"], "warn")
+
+
+@pytest.mark.parametrize("size", [(80, 24), (110, 34)])
+async def test_configure_warning_wraps_inside_the_box(env_file, fake_ops, size):
+    """A Label is only as wide as its text unless told otherwise: the long
+    diagnostic-limit warning must wrap instead of running off the box."""
+    fake_ops["diag"] = FirewallDiagnostics(count=5, setting_names=("a", "b", "c", "d", "e"), event_hub_streams=())
+    app = WizardApp(env_file)
+    async with app.run_test(size=size) as pilot:
+        s = await _open_deploy(app, pilot, "step-configure")
+        await _settle(pilot)
+        warn = s.query_one("#lbl-diag-limit-warn", Label)
+        body = s.query_one("#configure-body")
+        assert warn.display
+        assert warn.outer_size.height >= 2
+        assert warn.region.right <= body.region.right
+
+
+@pytest.mark.parametrize("size", [(80, 24), (110, 34)])
+async def test_checkboxes_and_radios_are_borderless_single_rows(env_file, size):
+    """A boxed 3-row checkbox / radio set inside the wizard box is visual clutter."""
+    app = WizardApp(env_file)
+    async with app.run_test(size=size) as pilot:
+        await _open_connect(app, pilot)
+        box = app.screen.query_one("#chk-policy-context", Checkbox)
+        assert box.outer_size.height == 1
+        radio = app.screen.query_one("#auth-radio", RadioSet)
+        assert radio.outer_size.height == 2  # one row per option, no border
+
+
+def test_policy_context_text_wraps_by_itself():
+    """Prose carries no hard line breaks: it must soft-wrap to the box width.
+    Only the paragraph and the cache line are separated by a newline."""
+    lines = screens._policy_context_text().plain.split("\n")
+    assert len(lines) == 2
+    assert lines[0].startswith("Reads the firewall") and lines[0].endswith("Nothing is written to Azure.")
+    assert lines[1].startswith("Local cache: ")
+
+
+@pytest.mark.parametrize("size", [(80, 24), (110, 34)])
+async def test_wizard_prose_has_no_hard_mid_sentence_breaks(env_file, fake_ops, size):
+    """A hard ``\n`` inside a sentence leaves ragged one-word lines in the box."""
+    app = WizardApp(env_file)
+    async with app.run_test(size=size) as pilot:
+        for factory in (ConnectOptionsScreen, PolicyContextScreen, EnterExistingHubScreen):
+            app.push_screen(factory())
+            await pilot.pause()
+            for info in app.screen.query(".wiz-info"):
+                lines = info.render().plain.split("\n")
+                for before, after in zip(lines, lines[1:], strict=False):
+                    if before.strip() and after.strip() and after.strip()[0].islower():
+                        assert before.rstrip()[-1] in ".:;)", (factory, before, after)
+            app.pop_screen()
+            await pilot.pause()
 
 
 async def test_configure_body_scrolls_on_80x24(env_file, fake_ops):

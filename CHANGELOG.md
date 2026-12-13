@@ -25,10 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Setup wizard**
-  - **Azure authentication & discovery:** verifies a live ARM token (`az account get-access-token`) before scanning, triggers `az login` when a cached session has expired, and surfaces CLI errors instead of reporting empty lists.
+  - **Azure authentication & discovery:** verifies a live ARM token (`az account get-access-token`) before scanning, triggers `az login` when a cached session has expired, adds a default `180s` timeout to `az` CLI calls, and surfaces CLI errors instead of reporting empty lists.
   - **`--reconfigure` and `.env`:** clears stale credential variables from `os.environ` before reloading `.env`, preserves custom `EVENT_HUB_CONSUMER_GROUP` and `EVENT_HUB_START_POSITION` values, and treats quoted empty values as unset.
   - **Deployment warnings & existing resource groups:** shows the CLI `stderr` reason on diagnostics/RBAC failures, treats `RoleAssignmentExists` as already assigned, keeps propagation logs concise, pauses on *Continue to Viewer →* when warnings occur, and checks `az group exists` (case-insensitively) so tags on existing resource groups are never overwritten.
-  - **Navigation, layout & escaping:** fixes *Back* transitions across screens and modals, makes wizard forms scroll cleanly at 80×24, escapes bracketed Azure names and CLI errors, hardens pasted connection-string validation, and aligns *Getting started* with the viewer's runtime role check.
+  - **Navigation, layout & escaping:** fixes *Back* transitions across screens and modals, removes hard mid-sentence wraps and box-in-box borders, sizes scrollable wizard bodies dynamically (no needless scrollbars on normal terminals, buttons stay visible at 80×24), escapes bracketed Azure names and CLI errors, hardens pasted connection-string validation, and aligns *Getting started* with the viewer's runtime role check.
 - **Evaluation trace & parser**
   - **Legacy DNAT rows:** now populate the public destination and firewall resource ID like structured `AZFWNatRule` rows (inspired by [ez-azfw-manager](https://github.com/samsmith-MSFT/ez-azfw-manager)).
   - **FQDN wildcards:** `*.contoso.com` no longer matches the apex `contoso.com`, while leading-wildcard `*contoso.com` matches both apex and subdomains. ([#55](https://github.com/cloudchristoph/az-firewall-watch/issues/55))
@@ -37,7 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Firewall & Policy tabs**
   - **Inherited DNS proxy settings:** distinguishes *not set* from *off*, follows the parent policy chain, notes Azure's known inheritance quirk, and treats `AZFWDnsQuery` as optional in Event Hub coverage (refreshes local policy cache once). ([#58](https://github.com/cloudchristoph/az-firewall-watch/issues/58))
   - **DNAT rule detail:** shows the translated target (`Translated  <address or FQDN>:<port>`) and notes DNS resolution for FQDN targets. ([#59](https://github.com/cloudchristoph/az-firewall-watch/issues/59))
-  - **Stopped (deallocated) firewalls:** detects VNet firewalls with no IP configurations, shows `State  stopped`, and stops misreporting missing public IPs as forced tunneling. ([#60](https://github.com/cloudchristoph/az-firewall-watch/issues/60))
+  - **Stopped (deallocated) firewalls:** detects VNet firewalls with no IP configurations, shows `State  stopped` (omitting `Provisioning: Succeeded`), surfaces a compact stopped-firewall waiting banner without a spinner, and stops misreporting missing public IPs as forced tunneling. ([#60](https://github.com/cloudchristoph/az-firewall-watch/issues/60))
+  - **Panel alignment & density:** tightens Firewall and Policy summary column alignment so Instance/Policy rows fit cleanly without wrapping, and summarises availability zones as `zone-redundant (1, 2, 3)` / `zone X` / `regional`.
 - **Startup & shutdown**
   - **Update check shutdown:** runs in a daemon thread so quitting no longer waits up to five seconds on a slow GitHub response.
   - **`start.bat` pip upgrade:** invokes `python -m pip` instead of `pip.exe` so self-updates succeed on Windows.

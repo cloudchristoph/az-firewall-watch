@@ -116,7 +116,7 @@ def test_row_width_follows_the_textual_parse():
     # _row measures the value to align the detail column; an escaped "[" is
     # one cell, not two, and a Rich-only parse would choke on "\\[/x".
     narrow = _row("Label", escape_markup("[on]"), "detail")
-    assert Content.from_markup(narrow).plain.endswith("[on]" + " " * 10 + "detail")
+    assert Content.from_markup(narrow).plain.endswith("[on]" + " " * 9 + "detail")
     _row("Label", escape_markup("\\[/x]"), "detail")
 
 

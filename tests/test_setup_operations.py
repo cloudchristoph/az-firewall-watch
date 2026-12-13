@@ -90,7 +90,7 @@ async def test_ensure_login_verifies_live_token(az, log):
     await ops.cli_ensure_login(_logger(log), lambda: None)
     token = az.called("account", "get-access-token")
     assert len(token) == 1
-    assert "https://management.azure.com" in token[0]
+    assert token[0][token[0].index("--resource") + 1] == "https://management.azure.com"
 
 
 async def test_ensure_login_expired_session_triggers_az_login(az, log, monkeypatch):

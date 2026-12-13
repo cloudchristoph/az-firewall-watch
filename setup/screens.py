@@ -113,7 +113,10 @@ def _fit_body(screen: Screen, body: Widget) -> None:
         return
     box_rows = int(limit.resolve(screen.size, screen.size))
     chrome = box.virtual_size.height + box.gutter.height - body.outer_size.height
-    body.styles.max_height = max(_MIN_BODY_ROWS, box_rows - chrome)
+    target = max(_MIN_BODY_ROWS, box_rows - chrome)
+    cur = body.styles.max_height
+    if cur is None or not cur.is_cells or int(cur.value) != target:
+        body.styles.max_height = target
 
 
 def _refit(screen: Screen) -> None:

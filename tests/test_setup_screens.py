@@ -931,6 +931,7 @@ class TestPickExisting:
             await pilot.pause(0.5)  # a Button ignores clicks while its press effect runs
             await pilot.click("#btn-select")
             await wait_until(pilot, lambda: isinstance(app.screen, ConnectOptionsScreen))
+            await pilot.pause()
             await pilot.click("#btn-back")
             await wait_until(pilot, lambda: isinstance(app.screen, PickExistingScreen))
             await pilot.pause()

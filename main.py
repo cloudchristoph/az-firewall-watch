@@ -42,6 +42,8 @@ def _maybe_run_wizard() -> bool:
         from setup.app import run_wizard
         if not run_wizard(BASE_DIR, reconfigure="--reconfigure" in sys.argv):
             return False
+        for key in ("EVENT_HUB_CONNECTION_STRING", "EVENT_HUB_NAMESPACE", "EVENT_HUB_NAME"):
+            os.environ.pop(key, None)
         load_env(BASE_DIR / ".env", override=True)
 
     return True

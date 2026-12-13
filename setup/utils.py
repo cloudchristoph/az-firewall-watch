@@ -47,6 +47,16 @@ def cli_error_text(exc: BaseException) -> str:
     return f"az {command} failed: {reason.removeprefix('ERROR:').strip()}"
 
 
+def cli_result_error(result: subprocess.CompletedProcess) -> str:
+    """Like :func:`cli_error_text`, for a ``CompletedProcess`` that was not
+    run with ``check=True`` and returned a non-zero exit status."""
+    return cli_error_text(
+        subprocess.CalledProcessError(
+            result.returncode, result.args, output=result.stdout, stderr=result.stderr,
+        )
+    )
+
+
 _LOC_SHORT: dict[str, str] = {
     "germanywestcentral": "gwc", "germanynorth": "gn",
     "westeurope": "we",          "northeurope": "ne",

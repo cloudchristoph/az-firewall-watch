@@ -77,6 +77,33 @@ def test_reconfigure_runs_the_wizard_despite_credentials(wizard, tmp_path: Path,
     assert main.os.environ["EVENT_HUB_CONNECTION_STRING"] == CONN  # the new value replaced the old
 
 
+def test_reconfigure_entra_to_sas_clears_stale_entra_vars(wizard, monkeypatch):
+    monkeypatch.setenv("EVENT_HUB_NAMESPACE", "old-ns.servicebus.windows.net")
+    monkeypatch.setenv("EVENT_HUB_NAME", "old-hub")
+    monkeypatch.setattr(main.sys, "argv", ["main.py", "--reconfigure"])
+    main._maybe_run_wizard()
+    assert "EVENT_HUB_NAMESPACE" not in main.os.environ
+    assert "EVENT_HUB_NAME" not in main.os.environ
+    assert main.os.environ["EVENT_HUB_CONNECTION_STRING"] == CONN
+
+
+def test_reconfigure_sas_to_entra_clears_stale_conn_str(wizard, tmp_path: Path, monkeypatch):
+    def _run_entra_wizard(base_dir: Path, reconfigure: bool = False) -> bool:
+        (base_dir / ".env").write_text(
+            "EVENT_HUB_NAMESPACE=new-ns.servicebus.windows.net\nEVENT_HUB_NAME=new-hub\n",
+            encoding="utf-8",
+        )
+        return True
+
+    monkeypatch.setattr(setup_app, "run_wizard", _run_entra_wizard)
+    monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", CONN)
+    monkeypatch.setattr(main.sys, "argv", ["main.py", "--reconfigure"])
+    main._maybe_run_wizard()
+    assert "EVENT_HUB_CONNECTION_STRING" not in main.os.environ
+    assert main.os.environ["EVENT_HUB_NAMESPACE"] == "new-ns.servicebus.windows.net"
+    assert main.os.environ["EVENT_HUB_NAME"] == "new-hub"
+
+
 @pytest.mark.parametrize("reconfigure", [False, True])
 def test_quitting_wizard_never_starts_viewer(wizard, monkeypatch, reconfigure):
     if reconfigure:

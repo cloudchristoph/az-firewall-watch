@@ -42,8 +42,9 @@ import setup.operations as ops
 from helpers import load_env
 from setup.app import WizardApp
 from setup.screens import (
-    AuthMethodScreen,
     ConfirmCreateRuleScreen,
+    ConnectOptionsScreen,
+    CustomizeNamesScreen,
     DeployNewScreen,
     EnterExistingHubScreen,
     PasteConnectionScreen,
@@ -136,8 +137,8 @@ async def _pass_policy_context(app, pilot) -> None:
     await pilot.click("#btn-next")
 
 
-async def _choose_auth(app, pilot, method: str) -> None:
-    await wait_until(pilot, lambda: isinstance(app.screen, AuthMethodScreen), 60, "auth method dialog")
+async def _choose_connect_options(app, pilot, method: str) -> None:
+    await wait_until(pilot, lambda: isinstance(app.screen, ConnectOptionsScreen), 60, "connection options dialog")
     await pilot.pause()
     if method == "sas":
         app.screen.query_one("#opt-sas").value = True
@@ -224,13 +225,14 @@ async def first_record_arrives(namespace: str, hub: str, timeout: float) -> dict
 async def _resolve_lab_sas() -> str:
     """A SAS string for the existing hub, read from a Listen rule that already exists."""
     subs = _az_json("account", "list", "--query", "[?state=='Enabled'].{id:id, name:name}")
-    for sub in subs:
-        hubs = await ops.scan_event_hubs([sub], lambda _m: None)
-        for sub_id, _name, rg, ns, eh in hubs:
-            if ns == NS_SHORT and eh == EH_NAME:
-                async def _decline() -> bool:
-                    return False
-                return await ops.resolve_sas_conn_str(sub_id, rg, ns, eh, E2E_LISTEN, lambda _m: None, _decline)
+    hubs = await ops.scan_event_hubs(subs, lambda _m: None)
+    for hub in hubs:
+        if hub.namespace == NS_SHORT and hub.event_hub == EH_NAME:
+            async def _decline() -> bool:
+                return False
+            return await ops.resolve_sas_conn_str(
+                hub.sub_id, hub.rg, hub.namespace, hub.event_hub, E2E_LISTEN, lambda _m: None, _decline,
+            )
     return ""
 
 
@@ -280,8 +282,8 @@ async def test_enter_existing_hub_entra_then_viewer_connects(env_file, clean_pro
 
 # ── discover ─────────────────────────────────────────────────────────────────
 
-async def _discover_and_select(app, pilot, ns_short: str, hub: str) -> tuple:
-    """Run the real scan, pick the hub, and return its (sub_id, sub_name, rg, ns, eh)."""
+async def _discover_and_select(app, pilot, ns_short: str, hub: str) -> ops.DiscoveredHub:
+    """Run the real scan, pick the hub, and return its :class:`DiscoveredHub`."""
     await pilot.pause()
     await app.push_screen(PickExistingScreen())
     await wait_until(
@@ -293,9 +295,9 @@ async def _discover_and_select(app, pilot, ns_short: str, hub: str) -> tuple:
     await pilot.pause()
     screen = app.screen
     assert screen.query_one(ContentSwitcher).current == "phase-select", _log_text(screen, "#scan-log")
-    items = screen._items
-    matches = [i for i, (_s, _n, _rg, ns, eh) in enumerate(items) if ns == ns_short and eh == hub]
-    assert matches, f"{ns_short}/{hub} not among the discovered hubs: {[(i[3], i[4]) for i in items]}"
+    items = screen._filtered
+    matches = [i for i, h in enumerate(items) if h.namespace == ns_short and h.event_hub == hub]
+    assert matches, f"{ns_short}/{hub} not among the discovered hubs: {[(h.namespace, h.event_hub) for h in items]}"
     screen.query_one("#hub-list", ListView).index = matches[0]
     await pilot.pause()
     await pilot.click("#btn-select")
@@ -307,8 +309,7 @@ async def test_discover_then_entra_then_viewer_connects(env_file, clean_process_
     app = WizardApp(env_file)
     async with app.run_test(size=(120, 50)) as pilot:
         await _discover_and_select(app, pilot, NS_SHORT, EH_NAME)
-        await _choose_auth(app, pilot, "entra")
-        await _pass_policy_context(app, pilot)
+        await _choose_connect_options(app, pilot, "entra")
         await wait_until(pilot, lambda: app._exit, 30, "wizard exit")
 
     assert has_entra_config(env_file)
@@ -321,8 +322,7 @@ async def test_discover_then_sas_reuses_existing_rule_then_viewer_connects(env_f
     app = WizardApp(env_file)
     async with app.run_test(size=(120, 50)) as pilot:
         await _discover_and_select(app, pilot, NS_SHORT, EH_NAME)
-        await _choose_auth(app, pilot, "sas")
-        await _pass_policy_context(app, pilot)
+        await _choose_connect_options(app, pilot, "sas")
         await wait_until(
             pilot, lambda: app._exit or isinstance(app.screen, ConfirmCreateRuleScreen), 120, "SAS resolution",
         )
@@ -392,45 +392,55 @@ async def _deploy_through_wizard(app, pilot, dep: _Deployment, auth: str) -> str
     screen = app.screen
     sw = lambda: screen.query_one(ContentSwitcher).current  # noqa: E731
     await wait_until(
-        pilot, lambda: sw() == "step-subscription" or bool(str(screen.query_one("#lbl-deploy-error").content)),
-        120, "login and subscription list",
+        pilot,
+        lambda: sw() in ("step-firewall", "step-existing-diag", "step-configure")
+        or bool(str(screen.query_one("#lbl-deploy-error").content)),
+        120, "login and firewall scan",
     )
-    assert sw() == "step-subscription", str(screen.query_one("#lbl-deploy-error").content)
-    subs = screen._subs
-    idx = [i for i, s in enumerate(subs) if SUBSCRIPTION in (s["name"], s["id"])]
-    assert idx, f"subscription {SUBSCRIPTION!r} not in {[s['name'] for s in subs]}"
-    dep.sub_id = subs[idx[0]]["id"]
-    screen.query_one("#sub-list", ListView).index = idx[0]
-    await pilot.pause()
-    await pilot.click("#btn-next-sub")
+    assert sw() != "step-loading", str(screen.query_one("#lbl-deploy-error").content)
 
-    await wait_until(
-        pilot, lambda: screen.query_one("#fw-list", ListView).display
-        or bool(str(screen.query_one("#lbl-fw-error").content)),
-        120, "firewall scan",
-    )
-    fws = screen._firewalls
-    fidx = [i for i, fw in enumerate(fws) if fw["name"] == FIREWALL]
-    assert fidx, f"firewall {FIREWALL!r} not in {[fw['name'] for fw in fws]}"
-    dep.fw_id = fws[fidx[0]]["id"]
-    screen.query_one("#fw-list", ListView).index = fidx[0]
+    if sw() == "step-firewall":
+        fws = screen._fw_filtered
+        fidx = [
+            i for i, fw in enumerate(fws)
+            if fw["name"] == FIREWALL and SUBSCRIPTION in (fw.get("sub_name", ""), fw.get("sub_id", ""))
+        ]
+        assert fidx, f"firewall {FIREWALL!r} in {SUBSCRIPTION!r} not in {[(fw['name'], fw.get('sub_name')) for fw in fws]}"
+        screen.query_one("#fw-list", ListView).index = fidx[0]
+        await pilot.pause()
+        await pilot.click("#btn-next-fw")
+        await wait_until(pilot, lambda: sw() in ("step-existing-diag", "step-configure"), 60, "diagnostics check")
+        await pilot.pause()
+
+    dep.sub_id = screen._target_sub
+    dep.fw_id = screen._selected_fw["id"]
+
+    if sw() == "step-existing-diag":
+        await pilot.click("#btn-deploy-anyway")
+        await wait_until(pilot, lambda: sw() == "step-configure", 30, "configure step")
+        await pilot.pause()
+
+    if auth == "sas":
+        screen.query_one("#opt-deploy-sas").value = True
+        await pilot.pause()
+
+    await pilot.click("#btn-customize-names")
+    await wait_until(pilot, lambda: isinstance(app.screen, CustomizeNamesScreen), 30, "customize names modal")
     await pilot.pause()
-    await pilot.click("#btn-next-fw")
-    await wait_until(pilot, lambda: sw() == "step-naming", 30, "naming step")
+    app.screen.query_one("#inp-rg", Input).value = E2E_RG
+    app.screen.query_one("#inp-ns-deploy", Input).value = dep.ns
+    app.screen.query_one("#inp-eh-name", Input).value = E2E_HUB
+    app.screen.query_one("#inp-diag-name", Input).value = E2E_DIAG
+    await pilot.click("#btn-apply")
+    await wait_until(pilot, lambda: isinstance(app.screen, DeployNewScreen), 30, "return to configure")
     await pilot.pause()
 
-    screen.query_one("#inp-rg", Input).value = E2E_RG
-    screen.query_one("#inp-ns-deploy", Input).value = dep.ns
-    screen.query_one("#inp-eh-name", Input).value = E2E_HUB
-    screen.query_one("#inp-diag-name", Input).value = E2E_DIAG
-    await pilot.click("#btn-next-naming")
-    await _choose_auth(app, pilot, auth)
-    await _pass_policy_context(app, pilot)
-    await wait_until(pilot, lambda: isinstance(app.screen, DeployNewScreen) and sw() == "step-summary", 30, "summary")
-    await pilot.pause()
     summary = str(screen.query_one("#summary-text", Static).content)
     assert dep.ns in summary and E2E_RG in summary and "using existing" not in summary
-    assert ("Entra ID" if auth == "entra" else "SAS connection string") in summary
+    if auth == "sas":
+        assert "Listen rule" in summary
+    else:
+        assert "Listen rule" not in summary
 
     dep.hub_scope = (
         f"/subscriptions/{dep.sub_id}/resourceGroups/{E2E_RG}"
@@ -438,11 +448,14 @@ async def _deploy_through_wizard(app, pilot, dep: _Deployment, auth: str) -> str
     )
     await pilot.click("#btn-deploy")
     await wait_until(
-        pilot, lambda: app._exit or not screen.query_one("#btn-back-progress", Button).disabled,
+        pilot,
+        lambda: app._exit
+        or not screen.query_one("#btn-back-progress", Button).disabled
+        or screen.query_one("#btn-continue-progress", Button).display,
         DEPLOY_TIMEOUT, "deployment",
     )
     log = _log_text(screen, "#progress-log")
-    assert app._exit, f"deployment failed:\n{log}"
+    assert app._exit, f"deployment failed or finished with warnings:\n{log}"
     return log
 
 
@@ -472,7 +485,7 @@ def _assert_deployed(dep: _Deployment, auth: str, user_id: str) -> None:
     assert diag["eventHubName"] == E2E_HUB
     assert diag["eventHubAuthorizationRuleId"].lower().endswith(f"/authorizationrules/{E2E_SEND}".lower())
     enabled = {entry["category"] for entry in diag["logs"] if entry["enabled"]}
-    assert enabled and enabled <= set(ops.VIEWER_CATEGORIES), enabled
+    assert enabled and enabled <= set(ops.STANDARD_CATEGORIES), enabled
     assert "AZFWNetworkRule" in enabled and "AZFWApplicationRule" in enabled
 
 
@@ -508,8 +521,7 @@ async def test_deploy_new_hub_entra_then_discover_sas_creates_rule(env_file, tmp
         app = WizardApp(sas_env)
         async with app.run_test(size=(120, 50)) as pilot:
             await _discover_and_select(app, pilot, dep.ns, E2E_HUB)
-            await _choose_auth(app, pilot, "sas")
-            await _pass_policy_context(app, pilot)
+            await _choose_connect_options(app, pilot, "sas")
             await wait_until(pilot, lambda: isinstance(app.screen, ConfirmCreateRuleScreen), 120, "create prompt")
             await pilot.pause()
             prompt = " ".join(str(s.content) for s in app.screen.query(Static))

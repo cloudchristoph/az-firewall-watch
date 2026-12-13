@@ -90,10 +90,42 @@ class WizardApp(App[bool]):
         height: auto;
         max-height: 30vh;
     }
+    #connect-body {
+        height: auto;
+        max-height: 45vh;
+    }
+    #configure-body {
+        height: auto;
+        max-height: 40vh;
+    }
+    #configure-body .wiz-warn, #configure-body .wiz-info {
+        margin-top: 1;
+        margin-bottom: 0;
+    }
+    #connect-body .wiz-section, #configure-body .wiz-section {
+        margin-top: 1;
+    }
+    #connect-body Checkbox, #configure-body Checkbox,
+    #connect-body RadioSet, #configure-body RadioSet {
+        width: 1fr;
+    }
+    /* The configure step's option labels are long; the wider box keeps them
+       on one line at 80 columns without clipping. */
+    DeployNewScreen .wiz-box {
+        width: 80;
+        max-width: 100%;
+    }
     ListView {
         height: 7;
         border: solid $primary-darken-2;
         margin-bottom: 1;
+    }
+    #hub-list, #fw-list {
+        height: 7;
+        margin-top: 1;
+    }
+    #existing-diag-list {
+        height: 5;
     }
     """
 

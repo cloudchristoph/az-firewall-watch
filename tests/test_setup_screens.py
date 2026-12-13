@@ -133,6 +133,8 @@ def fake_ops(monkeypatch):
 
     async def deploy_new_hub(**kwargs):
         state["calls"].append(("deploy", kwargs))
+        if state.get("deploy_warnings") and kwargs.get("warnings") is not None:
+            kwargs["warnings"].extend(state["deploy_warnings"])
         if isinstance(state["deploy_conn"], Exception):
             raise state["deploy_conn"]
         return state["deploy_conn"]
@@ -629,7 +631,7 @@ class TestPickExisting:
             await wait_until(pilot, lambda: isinstance(app.screen, PickExistingScreen))
             assert not app._exit
 
-    async def test_policy_context_back_returns_to_list(self, env_file, fake_ops):
+    async def test_policy_context_back_returns_to_auth_then_list(self, env_file, fake_ops):
         app = WizardApp(env_file)
         async with app.run_test(size=(100, 40)) as pilot:
             await self._open_and_scan(app, pilot)
@@ -637,10 +639,15 @@ class TestPickExisting:
             await pilot.click("#btn-select")
             await wait_until(pilot, lambda: isinstance(app.screen, AuthMethodScreen))
             await pilot.pause()
+            await _pick_radio(pilot, app.screen, "#opt-sas")
             await pilot.click("#btn-next")
             await wait_until(pilot, lambda: isinstance(app.screen, PolicyContextScreen))
             await pilot.pause()
             await pilot.press("escape")
+            await wait_until(pilot, lambda: isinstance(app.screen, AuthMethodScreen))
+            await pilot.pause()
+            assert app.screen.query_one("#auth-radio", RadioSet).pressed_button.id == "opt-sas"
+            await pilot.click("#btn-back")
             await wait_until(pilot, lambda: isinstance(app.screen, PickExistingScreen))
             await pilot.pause()
             assert app.screen.query_one(ContentSwitcher).current == "phase-select"
@@ -930,16 +937,61 @@ class TestDeployNew:
             for button, step in (
                 ("#btn-back-naming", "step-firewall"),
                 ("#btn-back-fw", "step-subscription"),
-                ("#btn-back-sub", "step-loading"),
             ):
                 await pilot.click(button)
                 await pilot.pause()
                 assert sw() == step
-            await pilot.click("#btn-back-loading")
+            await pilot.click("#btn-back-sub")
             await pilot.pause()
             assert isinstance(app.screen, WelcomeScreen)
             assert not app._exit
         assert not env_file.exists()
+
+    async def test_deploy_warnings_pause_until_continue(self, env_file, fake_ops):
+        fake_ops["deploy_warnings"] = ["Diagnostic settings could not be configured automatically."]
+        app = WizardApp(env_file)
+        async with app.run_test(size=(100, 50)) as pilot:
+            await self._through_summary(app, pilot, "sas")
+            await pilot.click("#btn-deploy")
+            await wait_until(pilot, lambda: app.screen.query_one("#btn-continue-progress", Button).display)
+            assert not app._exit
+            assert env_file.exists()
+            await pilot.click("#btn-continue-progress")
+            await wait_until(pilot, lambda: app._exit)
+            assert app.return_value is True
+
+    async def test_switching_subscription_resets_firewall_list(self, env_file, fake_ops):
+        fw2 = {**FW, "name": "fw-two", "id": FW["id"].replace("fw-hub", "fw-two")}
+        fake_ops["subs"] = [{"id": "s1", "name": "[Prod] Sub One"}, {"id": "s2", "name": "Sub Two"}]
+        fake_ops["firewalls"] = [FW]
+        app = WizardApp(env_file)
+        async with app.run_test(size=(100, 50)) as pilot:
+            await pilot.pause()
+            await app.push_screen(DeployNewScreen())
+            sw = lambda: app.screen.query_one(ContentSwitcher).current  # noqa: E731
+            await wait_until(pilot, lambda: sw() == "step-subscription")
+            app.screen.query_one("#sub-list", ListView).index = 0
+            await pilot.click("#btn-next-sub")
+            await wait_until(pilot, lambda: app.screen.query_one("#fw-list", ListView).display)
+            assert len(app.screen.query_one("#fw-list", ListView).children) == 1
+            await pilot.click("#btn-back-fw")
+            await pilot.pause()
+            fake_ops["firewalls"] = [fw2]
+            app.screen.query_one("#sub-list", ListView).index = 1
+            await pilot.click("#btn-next-sub")
+            await wait_until(pilot, lambda: app.screen.query_one("#fw-list", ListView).display)
+            assert len(app.screen.query_one("#fw-list", ListView).children) == 1
+            app.screen.query_one("#fw-list", ListView).index = 0
+            await pilot.click("#btn-next-fw")
+            await wait_until(pilot, lambda: sw() == "step-naming")
+            assert app.screen._selected_fw["name"] == "fw-two"
+
+    async def test_naming_buttons_visible_at_80x24(self, env_file, fake_ops):
+        app = WizardApp(env_file)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await self._to_naming(app, pilot)
+            btn = app.screen.query_one("#btn-next-naming", Button)
+            assert btn.region.bottom <= 24
 
     async def test_back_from_summary_returns_to_naming(self, env_file, fake_ops):
         app = WizardApp(env_file)
@@ -950,18 +1002,19 @@ class TestDeployNew:
             assert app.screen.query_one(ContentSwitcher).current == "step-naming"
             assert app.screen.query_one("#inp-ns-deploy", Input).value == "ehns-fwlogs-gwc-001"
 
-    @pytest.mark.parametrize("dialog", [AuthMethodScreen, PolicyContextScreen])
-    async def test_dialog_back_returns_to_naming(self, env_file, fake_ops, dialog):
+    async def test_dialog_back_walks_policy_to_auth_to_naming(self, env_file, fake_ops):
         app = WizardApp(env_file)
         async with app.run_test(size=(100, 50)) as pilot:
             await self._to_naming(app, pilot)
             await pilot.click("#btn-next-naming")
             await wait_until(pilot, lambda: isinstance(app.screen, AuthMethodScreen))
             await pilot.pause()
-            if dialog is PolicyContextScreen:
-                await pilot.click("#btn-next")
-                await wait_until(pilot, lambda: isinstance(app.screen, PolicyContextScreen))
-                await pilot.pause()
+            await pilot.click("#btn-next")
+            await wait_until(pilot, lambda: isinstance(app.screen, PolicyContextScreen))
+            await pilot.pause()
+            await pilot.click("#btn-back")
+            await wait_until(pilot, lambda: isinstance(app.screen, AuthMethodScreen))
+            await pilot.pause()
             await pilot.click("#btn-back")
             await wait_until(pilot, lambda: isinstance(app.screen, DeployNewScreen))
             await pilot.pause()

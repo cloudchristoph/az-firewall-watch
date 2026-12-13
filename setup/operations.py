@@ -11,7 +11,9 @@ import subprocess
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .utils import az_async, find_az
+from helpers import escape_rich_markup
+
+from .utils import az_async, cli_result_error, find_az
 
 # (sub_id, sub_name, resource_group, namespace, event_hub)
 HubItem = tuple[str, str, str, str, str]
@@ -25,6 +27,11 @@ VIEWER_CATEGORIES: tuple[str, ...] = (
     "AZFWFqdnResolveFailure", "AZFWFlowTrace", "AZFWFatFlow",
 )
 Log = Callable[[Any], Any]
+
+
+def _log_safe(value: str) -> str:
+    """Escape Rich markup line by line so multi-line CLI errors keep their line breaks."""
+    return "\n".join(escape_rich_markup(line) for line in value.split("\n"))
 
 
 # ---------------------------------------------------------------------------
@@ -58,15 +65,24 @@ async def cli_ensure_login(
     version = result.stdout.strip() if result.returncode == 0 else "unknown"
     log(f"[green]✓[/] Azure CLI {version}")
 
+    # ``account show`` only reads the local profile cache, so an expired
+    # session still passes it; a live ARM token proves the login really works.
     acc = await az_async("account", "show", "--query", "user.name", "-o", "tsv")
-    if acc.returncode != 0:
-        log("[yellow]![/] Not logged in — starting az login…")
+    needs_login = acc.returncode != 0
+    if not needs_login:
+        token = await az_async(
+            "account", "get-access-token",
+            "--resource", "https://management.azure.com", "--output", "none",
+        )
+        needs_login = token.returncode != 0
+    if needs_login:
+        log("[yellow]![/] Not logged in or session expired — starting az login…")
         with suspend():
             subprocess.run([az, "login"], check=True)
         acc = await az_async("account", "show", "--query", "user.name", "-o", "tsv")
 
     username = acc.stdout.strip()
-    log(f"[green]✓[/] Logged in as [bold]{username}[/]")
+    log(f"[green]✓[/] Logged in as [bold]{escape_rich_markup(username)}[/]")
 
     oid_result = await az_async(
         "ad", "signed-in-user", "show", "--query", "id", "-o", "tsv"
@@ -80,13 +96,18 @@ async def cli_ensure_login(
 
 
 async def list_subscriptions(log: Log) -> list[dict]:
-    """Return all enabled subscriptions as ``[{id, name}, …]``."""
+    """Return all enabled subscriptions as ``[{id, name}, …]``.
+
+    Raises :class:`RuntimeError` with the CLI's reason if the listing fails.
+    """
     result = await az_async(
         "account", "list",
         "--query", "[?state=='Enabled'].{id:id, name:name}",
         "-o", "json",
     )
-    subs: list[dict] = json.loads(result.stdout) if result.returncode == 0 else []
+    if result.returncode != 0:
+        raise RuntimeError(cli_result_error(result))
+    subs: list[dict] = json.loads(result.stdout) if result.stdout.strip() else []
     log(f"[cyan]i[/] Found {len(subs)} subscription(s)")
     return subs
 
@@ -102,11 +123,18 @@ async def scan_event_hubs(
     """Scan *subs* for all accessible Event Hubs.
 
     Returns a list of ``(sub_id, sub_name, rg, namespace, event_hub)`` tuples.
+    Subscriptions that cannot be listed are skipped as long as another one
+    works; if every subscription fails, raises :class:`RuntimeError` with the
+    last CLI reason instead of reporting an empty result.
     """
     items: list[HubItem] = []
+    succeeded = 0
+    last_error = ""
+    failed = 0
     for sub in subs:
         sub_id, sub_name = sub["id"], sub["name"]
-        log(f"[cyan]i[/] Scanning {sub_name}…")
+        safe_sub = escape_rich_markup(sub_name)
+        log(f"[cyan]i[/] Scanning {safe_sub}…")
         ns_result = await az_async(
             "eventhubs", "namespace", "list",
             "--subscription", sub_id,
@@ -114,7 +142,11 @@ async def scan_event_hubs(
             "-o", "json",
         )
         if ns_result.returncode != 0:
+            failed += 1
+            last_error = cli_result_error(ns_result)
+            log(f"[yellow]![/] Skipped {safe_sub}: {_log_safe(last_error)}")
             continue
+        succeeded += 1
         for ns_info in (json.loads(ns_result.stdout) or []):
             ns, rg = ns_info["name"], ns_info["rg"]
             eh_result = await az_async(
@@ -129,7 +161,12 @@ async def scan_event_hubs(
                 continue
             for eh in (json.loads(eh_result.stdout) or []):
                 items.append((sub_id, sub_name, rg, ns, eh))
-                log(f"[green]✓[/] {eh}  (ns: {ns}, rg: {rg})")
+                log(
+                    f"[green]✓[/] {escape_rich_markup(eh)}  "
+                    f"(ns: {escape_rich_markup(ns)}, rg: {escape_rich_markup(rg)})"
+                )
+    if not items and failed and not succeeded:
+        raise RuntimeError(last_error)
     return items
 
 
@@ -141,15 +178,18 @@ async def scan_firewalls(
     """List Azure Firewalls in *sub_id*.
 
     Returns a list of ``{name, rg, location, id}`` dicts.
+    Raises :class:`RuntimeError` with the CLI's reason if the listing fails.
     """
-    log(f"[cyan]i[/] Scanning for firewalls in {sub_name}…")
+    log(f"[cyan]i[/] Scanning for firewalls in {escape_rich_markup(sub_name)}…")
     result = await az_async(
         "network", "firewall", "list",
         "--subscription", sub_id,
         "--query", "[].{name:name, rg:resourceGroup, location:location, id:id}",
         "-o", "json",
     )
-    return json.loads(result.stdout) if result.returncode == 0 else []
+    if result.returncode != 0:
+        raise RuntimeError(cli_result_error(result))
+    return json.loads(result.stdout) if result.stdout.strip() else []
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +229,7 @@ async def resolve_sas_conn_str(
     Returns the connection string, or ``""`` if the user cancels creation.
     Raises on unrecoverable CLI errors (``check=True`` paths).
     """
-    log(f"[cyan]i[/] Looking up auth rule '{rule_name}'…")
+    log(f"[cyan]i[/] Looking up auth rule '{escape_rich_markup(rule_name)}'…")
     conn_str = ""
 
     # 1) Entity-level rules
@@ -211,7 +251,7 @@ async def resolve_sas_conn_str(
     chosen = preferred or next((r for r in entity_rules if _has_listen_rights(r)), None)
     if chosen:
         name = chosen["name"]
-        log(f"[green]✓[/] Using existing Event Hub rule '{name}'")
+        log(f"[green]✓[/] Using existing Event Hub rule '{escape_rich_markup(name)}'")
         keys = await az_async(
             "eventhubs", "eventhub", "authorization-rule", "keys", "list",
             "--subscription", sub_id, "--resource-group", rg,
@@ -247,7 +287,7 @@ async def resolve_sas_conn_str(
         )
         if chosen_ns:
             name = chosen_ns["name"]
-            log(f"[green]✓[/] Using existing namespace rule '{name}'")
+            log(f"[green]✓[/] Using existing namespace rule '{escape_rich_markup(name)}'")
             keys = await az_async(
                 "eventhubs", "namespace", "authorization-rule", "keys", "list",
                 "--subscription", sub_id, "--resource-group", rg,
@@ -262,7 +302,10 @@ async def resolve_sas_conn_str(
         if not await confirm_create():
             log("[yellow]![/] Rule creation canceled by user")
             return ""
-        log(f"[yellow]![/] No reusable Listen rule found — creating '{rule_name}'…")
+        log(
+            "[yellow]![/] No reusable Listen rule found — creating "
+            f"'{escape_rich_markup(rule_name)}'…"
+        )
         await az_async(
             "eventhubs", "eventhub", "authorization-rule", "create",
             "--subscription", sub_id, "--resource-group", rg,
@@ -301,6 +344,7 @@ async def deploy_new_hub(
     current_user_id: str,
     using_existing_rg: bool,
     log: Log,
+    warnings: list[str] | None = None,
 ) -> str:
     """Deploy an Event Hub namespace + hub, configure diagnostics, and (for
     Entra ID) assign the Data Receiver RBAC role.
@@ -308,15 +352,35 @@ async def deploy_new_hub(
     Returns the SAS primary connection string for ``auth_method='sas'``,
     or ``""`` for ``auth_method='entra'``.
 
+    Non-fatal failures (diagnostic settings, role assignment) are logged with
+    the CLI's reason and, if *warnings* is given, a short summary of each is
+    appended to it so the caller can show them after the log scrolls.
+
     Raises on Azure CLI errors (``check=True`` paths).
     """
     tags = ["project=az-firewall-watch", "managed-by=az-cli"]
+    safe_rg = escape_rich_markup(rg)
+    safe_ns = escape_rich_markup(ns)
+    safe_eh = escape_rich_markup(eh_name)
 
-    # Resource group
+    def warn(summary: str) -> None:
+        if warnings is not None:
+            warnings.append(summary)
+
+    # Resource group. ``az group create`` replaces the tags of an existing
+    # group (and needs subscription-level write access), so an existing one
+    # is only ever reused, never re-created.
+    if not using_existing_rg:
+        exists_res = await az_async(
+            "group", "exists", "--subscription", sub_id, "--name", rg, "-o", "tsv",
+        )
+        using_existing_rg = (
+            exists_res.returncode == 0 and exists_res.stdout.strip().lower() == "true"
+        )
     if using_existing_rg:
-        log(f"[cyan]i[/] Using existing resource group '{rg}'")
+        log(f"[cyan]i[/] Using existing resource group '{safe_rg}'")
     else:
-        log(f"[cyan]i[/] Creating resource group '{rg}'…")
+        log(f"[cyan]i[/] Creating resource group '{safe_rg}'…")
         await az_async(
             "group", "create",
             "--subscription", sub_id,
@@ -327,7 +391,7 @@ async def deploy_new_hub(
     log("[green]✓[/] Resource group ready")
 
     # Namespace
-    log(f"[cyan]i[/] Creating namespace '{ns}' (Basic SKU)…")
+    log(f"[cyan]i[/] Creating namespace '{safe_ns}' (Basic SKU)…")
     await az_async(
         "eventhubs", "namespace", "create",
         "--subscription", sub_id,
@@ -342,7 +406,7 @@ async def deploy_new_hub(
     # days since 2.6x) is above what the Basic tier accepts, and the create
     # then fails with MessagingGatewayBadRequest; one day is the tier's maximum
     # and plenty for a live viewer.
-    log(f"[cyan]i[/] Creating Event Hub '{eh_name}'…")
+    log(f"[cyan]i[/] Creating Event Hub '{safe_eh}'…")
     await az_async(
         "eventhubs", "eventhub", "create",
         "--subscription", sub_id,
@@ -357,7 +421,7 @@ async def deploy_new_hub(
     # SAS: Listen rule + connection string
     conn_str = ""
     if auth_method == "sas":
-        log(f"[cyan]i[/] Creating Listen rule '{listen_rule}'…")
+        log(f"[cyan]i[/] Creating Listen rule '{escape_rich_markup(listen_rule)}'…")
         await az_async(
             "eventhubs", "eventhub", "authorization-rule", "create",
             "--subscription", sub_id,
@@ -375,10 +439,10 @@ async def deploy_new_hub(
             "--query", "primaryConnectionString", "-o", "tsv",
             check=True,
         )
-        conn_str = keys.stdout.strip()
+        conn_str = _with_entity_path(keys.stdout.strip(), eh_name)
 
     # Send rule (used by diagnostics)
-    log(f"[cyan]i[/] Creating Send rule '{send_rule}'…")
+    log(f"[cyan]i[/] Creating Send rule '{escape_rich_markup(send_rule)}'…")
     await az_async(
         "eventhubs", "namespace", "authorization-rule", "create",
         "--subscription", sub_id,
@@ -412,12 +476,15 @@ async def deploy_new_hub(
         available_cats = [c for c in VIEWER_CATEGORIES if c in all_cats]
         unknown = [c for c in all_cats if c.startswith("AZFW") and c not in VIEWER_CATEGORIES]
         if unknown:
-            log(f"[cyan]i[/] Not enabling categories the viewer does not display: {', '.join(unknown)}")
+            log(
+                "[cyan]i[/] Not enabling categories the viewer does not display: "
+                f"{escape_rich_markup(', '.join(unknown))}"
+            )
     if not available_cats:
         available_cats = list(VIEWER_CATEGORIES)
     diag_logs = json.dumps([{"category": c, "enabled": True} for c in available_cats])
 
-    log(f"[cyan]i[/] Configuring diagnostic settings '{diag_name}'…")
+    log(f"[cyan]i[/] Configuring diagnostic settings '{escape_rich_markup(diag_name)}'…")
     diag_result = await az_async(
         "monitor", "diagnostic-settings", "create",
         "--name", diag_name,
@@ -430,19 +497,22 @@ async def deploy_new_hub(
     if diag_result.returncode == 0:
         log("[green]✓[/] Diagnostic settings configured — logs will start flowing shortly")
     else:
+        reason = _log_safe(cli_result_error(diag_result))
         log(
-            f"[yellow]![/] Could not configure diagnostics automatically.\n"
+            f"[yellow]![/] Could not configure diagnostics automatically: {reason}\n"
             f"    Configure manually in Azure Portal:\n"
-            f"    Firewall '{fw['name']}' → Diagnostic settings → Add\n"
-            f"    → Stream to Event Hub → ns: {ns}, hub: {eh_name}"
+            f"    Firewall '{escape_rich_markup(fw['name'])}' → Diagnostic settings → Add\n"
+            f"    → Stream to Event Hub → ns: {safe_ns}, hub: {safe_eh}"
         )
+        warn("Diagnostic settings could not be configured automatically.")
 
-    # Entra ID: assign Data Receiver role + propagation countdown
+    # Entra ID: assign Data Receiver role + propagation wait
     if auth_method == "entra":
         eh_scope = (
             f"/subscriptions/{sub_id}/resourceGroups/{rg}"
             f"/providers/Microsoft.EventHub/namespaces/{ns}/eventhubs/{eh_name}"
         )
+        safe_scope = escape_rich_markup(eh_scope)
         log("[cyan]i[/] Assigning 'Azure Event Hubs Data Receiver' role…")
         if current_user_id:
             rbac_result = await az_async(
@@ -455,20 +525,39 @@ async def deploy_new_hub(
             )
             if rbac_result.returncode == 0:
                 log("[green]✓[/] Data Receiver role assigned")
-                for remaining in range(30, 0, -1):
-                    log(f"[cyan]i[/] Waiting for permissions to propagate… {remaining}s")
-                    await asyncio.sleep(1)
+                await _wait_for_propagation(log)
+            elif _role_already_assigned(rbac_result):
+                log("[green]✓[/] Data Receiver role already assigned")
             else:
+                reason = _log_safe(cli_result_error(rbac_result))
                 log(
-                    "[yellow]![/] Could not assign role automatically — assign manually:\n"
+                    f"[yellow]![/] Could not assign role automatically: {reason}\n"
+                    "    Assign manually:\n"
                     "    Role: 'Azure Event Hubs Data Receiver'\n"
-                    f"    Scope: {eh_scope}"
+                    f"    Scope: {safe_scope}"
                 )
+                warn("The Data Receiver role could not be assigned automatically.")
         else:
             log(
                 "[yellow]![/] Could not determine current user — assign manually:\n"
                 "    Role: 'Azure Event Hubs Data Receiver'\n"
-                f"    Scope: {eh_scope}"
+                f"    Scope: {safe_scope}"
             )
+            warn("The Data Receiver role must be assigned manually (current user unknown).")
 
     return conn_str
+
+
+def _role_already_assigned(result: subprocess.CompletedProcess) -> bool:
+    stderr = result.stderr if isinstance(result.stderr, str) else ""
+    return "RoleAssignmentExists" in stderr or "already exists" in stderr.lower()
+
+
+async def _wait_for_propagation(log: Log, seconds: int = 30, step: int = 10) -> None:
+    """Wait for a fresh role assignment to take effect, logging only a few
+    lines: the wizard's log pane is short and a per-second countdown would
+    scroll earlier warnings out of view."""
+    log(f"[cyan]i[/] Waiting {seconds}s for permissions to propagate…")
+    for _ in range(seconds // step):
+        await asyncio.sleep(step)
+    log("[green]✓[/] Propagation wait complete")

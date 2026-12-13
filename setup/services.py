@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import io
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+
+from dotenv import dotenv_values
 
 
 def _read_env_text(env_file: Path) -> str:
@@ -13,28 +16,36 @@ def _read_env_text(env_file: Path) -> str:
         return env_file.read_text(encoding="latin-1")
 
 
+def _read_env_values(env_file: Path) -> dict[str, str]:
+    """Return non-empty key/value pairs from .env using python-dotenv parsing."""
+    if not env_file.exists():
+        return {}
+    raw = dotenv_values(stream=io.StringIO(_read_env_text(env_file)), interpolate=False)
+    return {
+        key: value.strip()
+        for key, value in raw.items()
+        if value is not None and value.strip()
+    }
+
+
+def _preserved_hub_settings(env_file: Path) -> tuple[str, str]:
+    """Return existing (consumer_group, start_position) from .env, or defaults."""
+    values = _read_env_values(env_file)
+    return (
+        values.get("EVENT_HUB_CONSUMER_GROUP", "$Default"),
+        values.get("EVENT_HUB_START_POSITION", "latest"),
+    )
+
+
 def get_existing_conn_str(env_file: Path) -> str | None:
     """Return a non-empty connection string from .env, or None."""
-    if not env_file.exists():
-        return None
-    for line in _read_env_text(env_file).splitlines():
-        if line.startswith("EVENT_HUB_CONNECTION_STRING="):
-            value = line[len("EVENT_HUB_CONNECTION_STRING="):].strip()
-            return value if value else None
-    return None
+    return _read_env_values(env_file).get("EVENT_HUB_CONNECTION_STRING")
 
 
 def has_entra_config(env_file: Path) -> bool:
     """Return True if .env has EVENT_HUB_NAMESPACE and EVENT_HUB_NAME set."""
-    if not env_file.exists():
-        return False
-    found_ns = found_name = False
-    for line in _read_env_text(env_file).splitlines():
-        if line.startswith("EVENT_HUB_NAMESPACE=") and line.split("=", 1)[1].strip():
-            found_ns = True
-        if line.startswith("EVENT_HUB_NAME=") and line.split("=", 1)[1].strip():
-            found_name = True
-    return found_ns and found_name
+    values = _read_env_values(env_file)
+    return bool(values.get("EVENT_HUB_NAMESPACE") and values.get("EVENT_HUB_NAME"))
 
 
 _POLICY_CONTEXT_COMMENT = (
@@ -88,13 +99,14 @@ def _write_private(env_file: Path, text: str) -> None:
 def write_env(env_file: Path, conn_str: str, policy_context: bool = True) -> None:
     """Write a connection-string-based .env file."""
     ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    consumer_group, start_position = _preserved_hub_settings(env_file)
     _write_private(
         env_file,
         f"# Written by setup.app - {ts}\n"
         "# Do NOT commit this file - it contains a shared access key.\n"
         f"EVENT_HUB_CONNECTION_STRING={conn_str}\n"
-        "EVENT_HUB_CONSUMER_GROUP=$Default\n"
-        "EVENT_HUB_START_POSITION=latest\n"
+        f"EVENT_HUB_CONSUMER_GROUP={consumer_group}\n"
+        f"EVENT_HUB_START_POSITION={start_position}\n"
         + _POLICY_CONTEXT_COMMENT + _policy_context_line(policy_context)
         + _update_check_block(env_file),
     )
@@ -103,6 +115,7 @@ def write_env(env_file: Path, conn_str: str, policy_context: bool = True) -> Non
 def write_env_entra(env_file: Path, namespace: str, hub_name: str, policy_context: bool = True) -> None:
     """Write an Entra ID (passwordless) .env file."""
     ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    consumer_group, start_position = _preserved_hub_settings(env_file)
     _write_private(
         env_file,
         f"# Written by setup.app - {ts}\n"
@@ -110,8 +123,8 @@ def write_env_entra(env_file: Path, namespace: str, hub_name: str, policy_contex
         "# Your identity must have 'Azure Event Hubs Data Receiver' role.\n"
         f"EVENT_HUB_NAMESPACE={namespace}\n"
         f"EVENT_HUB_NAME={hub_name}\n"
-        "EVENT_HUB_CONSUMER_GROUP=$Default\n"
-        "EVENT_HUB_START_POSITION=latest\n"
+        f"EVENT_HUB_CONSUMER_GROUP={consumer_group}\n"
+        f"EVENT_HUB_START_POSITION={start_position}\n"
         + _POLICY_CONTEXT_COMMENT + _policy_context_line(policy_context)
         + _update_check_block(env_file),
     )

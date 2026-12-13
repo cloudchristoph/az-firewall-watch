@@ -249,7 +249,8 @@ to authenticate against it:
 - **Entra ID** *(recommended)*: passwordless auth via your Azure CLI login
   (`az login`), managed identity, environment credentials, and so on. Nothing secret is written
   to `.env`. Requires the **Azure Event Hubs Data Receiver** role on the namespace
-  or hub; the wizard verifies your assignment up front.
+  or hub; the viewer verifies the role on connect (when policy context is enabled),
+  and the *Deploy new* path attempts to assign it automatically.
 - **SAS auth rule**: looks for a reusable Listen-only authorization rule on the
   hub; if none exists you are asked to confirm the creation of a new one before
   the connection string is written to `.env`.

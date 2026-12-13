@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import ipaddress
+import os
 import re
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import (
@@ -22,7 +23,9 @@ from textual.widgets import (
     Header,
     Input,
     Label,
+    LoadingIndicator,
     Select,
+    Static,
     Switch,
     TabbedContent,
     TabPane,
@@ -30,16 +33,16 @@ from textual.widgets import (
 
 from dialogs import PolicyContextNoticeDialog, StatusBar
 from fw_parser import FirewallDataRow
-from helpers import _category_text, _highlight, _is_ipv6, _to_local, address_matches
+from helpers import _category_text, _highlight, _is_ipv6, _to_local, address_matches, display_safe
 
 from .arm import is_firewall_resource_id
 from .azure_resources import FirewallInfo, FirewallPolicyInfo, IpGroupInfo
-from .cache import CachedSnapshot
+from .cache import CachedSnapshot, find_firewall_for_hub
 from .cache import load as load_cached
 from .config import CATEGORY_GROUPS, CATEGORY_OPTIONS, MAX_ROWS, TABLE_TRIM_SLACK, VERSION
 from .credentials import create_credential
 from .enrichment import find_matching_ip_groups, resolve_fw_instance
-from .management import load_management_data
+from .management import discover_firewall_for_hub, load_management_data
 from .streaming import run_stream
 from .trace import Flow, LoggedMatch, build_trace, find_logged_rule
 from .updates import check_for_update
@@ -115,6 +118,27 @@ class FirewallLogApp(App[None]):
         height: 1fr;
         padding: 0;
     }
+    #waiting-banner {
+        display: none;
+        height: auto;
+        margin: 1 2;
+        padding: 1 2;
+        background: $surface;
+        border: solid $primary;
+    }
+    #waiting-banner #waiting-title {
+        text-style: bold;
+        color: $success;
+        margin-bottom: 1;
+    }
+    #waiting-banner #waiting-detail {
+        color: $text-muted;
+        margin-bottom: 1;
+    }
+    #waiting-banner #waiting-spinner {
+        height: 1;
+    }
+
     DataTable {
         height: 1fr;
     }
@@ -174,6 +198,7 @@ class FirewallLogApp(App[None]):
         if not self._policy_context:
             self._arm_disabled.set()
         self._deferred_firewall_id: str | None = None
+        self._deferred_proactive_hub: tuple[str, str] | None = None
         self._env_file = env_file
         self._update_check = update_check  # off: no request to api.github.com
         self._all_rows: list[FirewallDataRow] = []
@@ -187,6 +212,11 @@ class FirewallLogApp(App[None]):
         self._row_index: dict[str, FirewallDataRow] = {}
         # Policy context state (firewall, policy, IP groups from ARM)
         self._firewall_id: str | None = None
+        self._firewall_id_from_event: bool = False
+        self._waiting_for_first_event: bool = False
+        self._waiting_namespace: str = ""
+        self._waiting_hub: str = ""
+        self._received_real_event: bool = False
         self._fw_info: FirewallInfo | None = None
         self._policy_info: FirewallPolicyInfo | None = None
         self._ip_groups: dict[str, IpGroupInfo] = {}
@@ -204,8 +234,7 @@ class FirewallLogApp(App[None]):
                 with TabPane("Logs", id="tab-logs"):
                     # The filter bar belongs to the Logs tab: above the tab strip it
                     # would show and hide with the tab and make the strip jump.
-                    yield from self._compose_filter_bar()
-                    yield DataTable(zebra_stripes=True, cursor_type="row", id="log-table")
+                    yield from self._compose_logs_pane()
                 with TabPane("Firewall", id="tab-firewall"):
                     yield FirewallView(id="firewall-view")
                 with TabPane("Policy", id="tab-policy"):
@@ -213,9 +242,17 @@ class FirewallLogApp(App[None]):
                 with TabPane("IP Groups", id="tab-ipgroups"):
                     yield IpGroupsView(id="ipgroups-view")
         else:
-            yield from self._compose_filter_bar()
-            yield DataTable(zebra_stripes=True, cursor_type="row", id="log-table")
+            yield from self._compose_logs_pane()
         yield StatusBar(id="status")
+
+    @classmethod
+    def _compose_logs_pane(cls) -> ComposeResult:
+        yield from cls._compose_filter_bar()
+        with Vertical(id="waiting-banner"):
+            yield Static("", id="waiting-title")
+            yield Static("", id="waiting-detail")
+            yield LoadingIndicator(id="waiting-spinner")
+        yield DataTable(zebra_stripes=True, cursor_type="row", id="log-table")
 
     @staticmethod
     def _compose_filter_bar() -> ComposeResult:
@@ -301,7 +338,11 @@ class FirewallLogApp(App[None]):
             return
         if self._deferred_firewall_id is not None:
             fid, self._deferred_firewall_id = self._deferred_firewall_id, None
+            self._deferred_proactive_hub = None
             self.request_mgmt_load(fid)  # the consent is in; now the metadata may load
+        elif self._deferred_proactive_hub is not None:
+            hub_ref, self._deferred_proactive_hub = self._deferred_proactive_hub, None
+            self.request_proactive_firewall_load(*hub_ref)
 
     def _persist_policy_context(self, enabled: bool) -> None:
         """Remember the decision in .env (only when a .env exists next to us)."""
@@ -319,7 +360,9 @@ class FirewallLogApp(App[None]):
         self._arm_disabled.set()
         self._context_decided.set()
         self._firewall_id = None
+        self._firewall_id_from_event = False
         self._deferred_firewall_id = None
+        self._deferred_proactive_hub = None
         self._mgmt_loaded = False
         self._snapshot = None
         self._known_rules = set()
@@ -327,6 +370,7 @@ class FirewallLogApp(App[None]):
         self._ip_groups = {}
         self._subnet_cidrs = []
         self.workers.cancel_group(self, "mgmt")
+        self.workers.cancel_group(self, "mgmt-discover")
         status = self.query_one("#status", StatusBar)
         status.ctx_state, status.ctx_detail, status.ctx_fetched_at = "off", "", None
         try:
@@ -336,7 +380,59 @@ class FirewallLogApp(App[None]):
             tabs.active = "tab-logs"
         except Exception:
             pass
+        self._update_waiting_banner()
         self._refresh_table()
+
+    # ── non-blocking waiting banner ────────────────────────────────────────────
+    def show_waiting_banner(self, namespace: str, hub: str) -> None:
+        """Show the inline 'connected — waiting for first event' banner in the Logs tab."""
+        if self._received_real_event or self._closing:
+            return
+        self._waiting_for_first_event = True
+        self._waiting_namespace = namespace
+        self._waiting_hub = hub
+        self._update_waiting_banner()
+        try:
+            self.query_one("#waiting-banner", Vertical).display = True
+        except NoMatches:
+            pass
+
+    def hide_waiting_banner(self, *, received_event: bool = False) -> None:
+        """Hide the inline waiting banner (permanently once a real event arrives)."""
+        if received_event:
+            self._received_real_event = True
+        self._waiting_for_first_event = False
+        try:
+            self.query_one("#waiting-banner", Vertical).display = False
+        except NoMatches:
+            pass
+
+    def _update_waiting_banner(self) -> None:
+        if not self._waiting_for_first_event:
+            return
+        try:
+            title = self.query_one("#waiting-title", Static)
+            detail = self.query_one("#waiting-detail", Static)
+        except NoMatches:
+            return
+        title.update("✓  Connected — waiting for first event…")
+        ns = display_safe(self._waiting_namespace)
+        hub = display_safe(self._waiting_hub)
+        lines = [f"Namespace: {ns}  ·  Hub: {hub}"]
+        if self._fw_info is not None and self._fw_info.stopped:
+            fw_name = display_safe(self._fw_info.name)
+            lines.append(
+                f"Firewall '{fw_name}' is stopped (deallocated) — no log events will arrive while it is stopped. "
+                "Switch to the Firewall, Policy or IP Groups tabs to inspect its configuration."
+            )
+        elif self._policy_context:
+            lines.append(
+                "First logs from a new diagnostic setting can take 10–15 minutes. "
+                "You can already browse the Firewall, Policy and IP Groups tabs."
+            )
+        else:
+            lines.append("First logs from a new diagnostic setting can take 10–15 minutes.")
+        detail.update(Text("\n".join(lines)))
 
     # ── workers ────────────────────────────────────────────────────────────────
     @work(exclusive=True)
@@ -400,6 +496,7 @@ class FirewallLogApp(App[None]):
             self._fw_name_set = True
         status.ctx_state, status.ctx_detail, status.ctx_fetched_at = "loaded", "", snap.fetched_at
         self._refresh_context_views()
+        self._update_waiting_banner()
         self._refresh_table()
 
     def _cache_age_label(self) -> str:
@@ -489,19 +586,72 @@ class FirewallLogApp(App[None]):
                         out[gid] = out.get(gid, 0) + 1
         return out
 
-    def request_mgmt_load(self, firewall_id: str) -> None:
-        """Called from streaming.on_event when we first see a resourceId."""
+    def request_mgmt_load(self, firewall_id: str, *, from_event: bool = True) -> None:
+        """Load policy context for *firewall_id*.
+
+        Proactive lookups (``from_event=False``, from cache, optional env var or
+        ARM discovery) populate the tabs before the first log arrives; a real
+        Event Hub record (``from_event=True``) remains authoritative and switches
+        context if the Event Hub turns out to stream from a different firewall.
+        """
         if not self._policy_context or not is_firewall_resource_id(firewall_id):
             return  # off, or not a firewall id: it would carry the ARM token elsewhere
         if self._awaiting_context_answer:
             # Consent pending: remember the firewall, touch nothing yet.
-            if self._deferred_firewall_id is None:
+            if self._deferred_firewall_id is None or from_event:
                 self._deferred_firewall_id = firewall_id
             return
         if self._firewall_id is None:
             self._firewall_id = firewall_id
+            self._firewall_id_from_event = from_event
             self.query_one("#status", StatusBar).ctx_state = "loading"
             self._load_mgmt(firewall_id)
+            return
+        if from_event and not self._firewall_id_from_event:
+            self._firewall_id_from_event = True
+            if firewall_id.lower() != self._firewall_id.lower():
+                self._firewall_id = firewall_id
+                self.query_one("#status", StatusBar).ctx_state = "loading"
+                self._load_mgmt(firewall_id)
+
+    def request_proactive_firewall_load(self, namespace: str, hub: str) -> None:
+        """Resolve and load the firewall for *namespace*/*hub* before the first event arrives."""
+        if not self._policy_context or self._firewall_id is not None or self._closing:
+            return
+        if self._awaiting_context_answer:
+            self._deferred_proactive_hub = (namespace, hub)
+            return
+        self._discover_firewall_context(namespace, hub)
+
+    @work(exclusive=True, group="mgmt-discover")
+    async def _discover_firewall_context(self, namespace: str, hub: str) -> None:
+        """Find the firewall ID via optional env var, local cache, or ARM discovery."""
+        if not self.arm_access_allowed() or self._firewall_id is not None:
+            return
+
+        env_fw = (os.environ.get("FIREWALL_RESOURCE_ID") or "").strip()
+        if env_fw and is_firewall_resource_id(env_fw):
+            self.request_mgmt_load(env_fw, from_event=False)
+            return
+
+        cached_fw = find_firewall_for_hub(namespace, hub)
+        if cached_fw is not None:
+            self.request_mgmt_load(cached_fw, from_event=False)
+            return
+
+        try:
+            credential = self.get_credential()
+        except Exception:
+            credential = None
+        discovered = await discover_firewall_for_hub(namespace, hub, credential=credential)
+        if (
+            discovered is not None
+            and not self._closing
+            and self.is_running
+            and self.arm_access_allowed()
+            and self._firewall_id is None
+        ):
+            self.request_mgmt_load(discovered, from_event=False)
 
     # ── periodic flush ─────────────────────────────────────────────────────────
     async def _flush_rows(self) -> None:

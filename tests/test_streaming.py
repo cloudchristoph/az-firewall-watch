@@ -92,6 +92,9 @@ class FakeClient:
         return False
 
     async def get_partition_ids(self) -> list[str]:
+        gate = self._step.get("probe_gate")
+        if gate is not None:
+            await gate.wait()
         exc = self._step.get("probe")
         if exc is not None:
             raise exc
@@ -216,19 +219,33 @@ async def test_sas_connect_shows_splash_then_streams_rows(monkeypatch, fake_clie
         assert client.received_position == "@latest"
 
 
-async def test_splash_shows_namespace_and_hub_but_never_the_key(monkeypatch, fake_client):
+async def test_splash_and_waiting_banner_show_namespace_and_hub_but_never_the_key(monkeypatch, fake_client):
     monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", SAS_CONN)
-    fake_client.script = [{"events": []}]  # connected, but no events → splash stays
+    gate = asyncio.Event()
+    fake_client.script = [{"probe_gate": gate, "events": []}]
     app = FirewallLogApp()
     async with app.run_test(size=(140, 40)) as pilot:
+        # While connecting, ConnectingDialog shows namespace + hub (never the key).
         await wait_for_dialog(pilot, app, ConnectingDialog)
-        await wait_until(pilot, lambda: _connected(app))
-        text = _dialog_text(app.screen)
-        fields = {k.strip(): v.strip() for k, v in (line.split(":", 1) for line in text.splitlines() if ":" in line)}
+        splash_text = _dialog_text(app.screen)
+        fields = {k.strip(): v.strip() for k, v in (line.split(":", 1) for line in splash_text.splitlines() if ":" in line)}
         assert fields["Namespace"] == "lab-ns.servicebus.windows.net"
         assert fields["Hub"] == "firewall-logs"
-        assert "SECRET" not in text
-        assert "waiting for first event" in text
+        assert "SECRET" not in splash_text
+
+        # Once connected, ConnectingDialog closes immediately and the non-blocking waiting banner appears.
+        gate.set()
+        await wait_until(pilot, lambda: _connected(app))
+        await pilot.pause()
+        assert not isinstance(app.screen, ConnectingDialog)
+        banner = app.query_one("#waiting-banner")
+        assert banner.display
+        banner_text = "\n".join(str(s.content) for s in banner.query(Static))
+        banner_lines = banner_text.splitlines()
+        assert "waiting for first event" in banner_lines[0]
+        assert banner_lines[1] == "Namespace: lab-ns.servicebus.windows.net  ·  Hub: firewall-logs"
+        assert "SECRET" not in banner_text
+        assert app.query_one("#status", StatusBar).eh_detail == "waiting for events"
 
 
 async def test_consumer_group_and_start_position_from_env(monkeypatch, fake_client):
@@ -262,7 +279,7 @@ async def test_skipped_and_malformed_events_are_counted_not_displayed(monkeypatc
         assert status.skipped == 3  # the two SKIP records and the event that is not JSON
 
 
-async def test_splash_stays_until_a_real_firewall_event(monkeypatch, fake_client):
+async def test_waiting_banner_stays_until_a_real_firewall_event(monkeypatch, fake_client, firewall_id):
     monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", SAS_CONN)
     other = {"resourceId": "/SUBSCRIPTIONS/x/PROVIDERS/MICROSOFT.NETWORK/VIRTUALNETWORKS/v",
              "category": "AZFWNetworkRule", "time": "t", "properties": {}}
@@ -270,7 +287,12 @@ async def test_splash_stays_until_a_real_firewall_event(monkeypatch, fake_client
     app = FirewallLogApp()
     async with app.run_test(size=(140, 40)) as pilot:
         await wait_until(pilot, lambda: app.query_one("#status", StatusBar).skipped == 1)
-        assert isinstance(app.screen, ConnectingDialog)
+        assert not isinstance(app.screen, ConnectingDialog)
+        assert app.query_one("#waiting-banner").display
+
+        await fake_client.instances[0].on_event(None, FakeEvent(_records(firewall_id, 1)))
+        await wait_until(pilot, lambda: not app.query_one("#waiting-banner").display)
+        assert app.query_one("#status", StatusBar).eh_detail == ""
 
 
 async def test_paused_app_drops_incoming_events(monkeypatch, fake_client, firewall_id):
@@ -283,24 +305,25 @@ async def test_paused_app_drops_incoming_events(monkeypatch, fake_client, firewa
         await pilot.pause(0.3)
         assert app._pending == []
         assert app._all_rows == []
-        assert isinstance(app.screen, ConnectingDialog)
+        assert not isinstance(app.screen, ConnectingDialog)
+        assert app.query_one("#waiting-banner").display
 
 
-async def test_update_dialog_survives_first_event(monkeypatch, fake_client, firewall_id):
-    """The Update dialog sits above the splash; the splash must go, the update must stay."""
+async def test_update_dialog_survives_connect(monkeypatch, fake_client):
+    """The Update dialog sits above the splash; connecting removes the splash, the update must stay."""
     monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", SAS_CONN)
-    fake_client.script = [{"events": []}]
+    gate = asyncio.Event()
+    fake_client.script = [{"probe_gate": gate, "events": []}]
     app = FirewallLogApp()
     async with app.run_test(size=(140, 40)) as pilot:
-        await wait_until(pilot, lambda: _connected(app))
+        await wait_for_dialog(pilot, app, ConnectingDialog)
         await app.push_screen(UpdateDialog("9.9.9", "https://example.test/rel"))
         await pilot.pause()
         assert isinstance(app.screen, UpdateDialog)
         assert len(app.screen_stack) == 3  # main, connecting, update
 
-        # Deliver the first real event through the same callback the client would use.
-        client = fake_client.instances[0]
-        await client.on_event(None, FakeEvent(_records(firewall_id, 1)))
+        gate.set()
+        await wait_until(pilot, lambda: _connected(app))
         await pilot.pause(0.2)
 
         assert isinstance(app.screen, UpdateDialog)
@@ -309,22 +332,23 @@ async def test_update_dialog_survives_first_event(monkeypatch, fake_client, fire
         assert len(app.screen_stack) == 2
 
 
-async def test_policy_context_notice_survives_first_event(monkeypatch, fake_client, firewall_id, tmp_path):
-    """The policy-context notice is pushed on top of the splash at start-up. The first
-    event must remove the splash underneath it, keep the notice, and keep its
-    callback wired so the answer still lands in .env."""
+async def test_policy_context_notice_survives_connect(monkeypatch, fake_client, tmp_path):
+    """The policy-context notice is pushed on top of the splash at start-up. Connecting
+    must remove the splash underneath it, keep the notice, and keep its callback wired
+    so the answer still lands in .env."""
     monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", SAS_CONN)
-    fake_client.script = [{"events": []}]
+    gate = asyncio.Event()
+    fake_client.script = [{"probe_gate": gate, "events": []}]
     env = tmp_path / ".env"
     env.write_text(f"EVENT_HUB_CONNECTION_STRING={SAS_CONN}\n", encoding="utf-8")
     app = FirewallLogApp(policy_context=True, policy_context_notice=True, env_file=env)
     async with app.run_test(size=(140, 40)) as pilot:
-        await wait_until(pilot, lambda: _connected(app))
+        await wait_until(pilot, lambda: any(isinstance(s, ConnectingDialog) for s in app.screen_stack))
         # the splash is pushed *beneath* the notice, so the question is visible at once
         assert [type(s).__name__ for s in app.screen_stack] == ["Screen", "ConnectingDialog", "PolicyContextNoticeDialog"]
 
-        client = fake_client.instances[0]
-        await client.on_event(None, FakeEvent(_records(firewall_id, 1)))
+        gate.set()
+        await wait_until(pilot, lambda: _connected(app))
         await pilot.pause(0.2)
 
         assert isinstance(app.screen, PolicyContextNoticeDialog)  # bug: used to be popped
@@ -439,7 +463,8 @@ async def test_error_dialog_q_quits_app(monkeypatch, fake_client):
 
 async def test_connecting_dialog_escape_quits_app(monkeypatch, fake_client):
     monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", SAS_CONN)
-    fake_client.script = [{"events": []}]
+    gate = asyncio.Event()
+    fake_client.script = [{"probe_gate": gate, "events": []}]
     app = FirewallLogApp()
     async with app.run_test(size=(140, 40)) as pilot:
         await wait_for_dialog(pilot, app, ConnectingDialog)
@@ -517,15 +542,79 @@ async def test_auth_error_after_connect_still_stops_with_dialog(monkeypatch, fak
 
 async def test_worker_cancellation_pops_splash_and_stops(monkeypatch, fake_client):
     monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", SAS_CONN)
-    fake_client.script = [{"events": []}]
+    gate = asyncio.Event()
+    fake_client.script = [{"probe_gate": gate, "events": []}]
     app = FirewallLogApp()
     async with app.run_test(size=(140, 40)) as pilot:
-        await wait_until(pilot, lambda: _connected(app))
+        await wait_for_dialog(pilot, app, ConnectingDialog)
         assert isinstance(app.screen, ConnectingDialog)
         app.workers.cancel_all()
         await wait_until(pilot, lambda: app.query_one("#status", StatusBar).eh_state == "stopped")
         assert not isinstance(app.screen, ConnectingDialog)
+        assert not app.query_one("#waiting-banner").display
         assert app.is_running
+
+
+async def test_proactive_stopped_firewall_loads_context_and_updates_waiting_banner(monkeypatch, fake_client, firewall_id):
+    """A stopped firewall sends no logs: connecting must unlock the UI, load policy
+    context proactively, and explain on the Logs banner why no events arrive."""
+    from viewer.azure_resources import FirewallInfo
+    from viewer.cache import CachedSnapshot
+
+    monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", SAS_CONN)
+    fake_client.script = [{"events": []}]
+    monkeypatch.setattr(app_module, "find_firewall_for_hub", lambda ns, hub: firewall_id)
+
+    stopped_fw = FirewallInfo(
+        id=firewall_id, name="fw-lab-stopped", subscription_id="00000000-0000-0000-0000-000000000000",
+        resource_group="rg-hub", location="germanywestcentral", sku_name="AZFW_VNet", sku_tier="Standard",
+        provisioning_state="Succeeded", ip_configs=[],
+    )
+
+    async def _fake_load(fid, **_kw):
+        assert fid == firewall_id
+        return CachedSnapshot(firewall=stopped_fw, policy=None, fetched_at=time.time())
+
+    monkeypatch.setattr(app_module, "load_management_data", _fake_load)
+    monkeypatch.setattr(app_module, "load_cached", lambda _fid: None)
+
+    app = FirewallLogApp(policy_context=True)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await wait_until(pilot, lambda: app._mgmt_loaded)
+        await pilot.pause()
+        assert not isinstance(app.screen, ConnectingDialog)
+        assert app.sub_title == "fw-lab-stopped"
+        banner_text = "\n".join(str(s.content) for s in app.query_one("#waiting-banner").query(Static))
+        assert "fw-lab-stopped" in banner_text and "stopped (deallocated)" in banner_text
+
+
+async def test_live_event_overrides_proactive_firewall_id(monkeypatch, fake_client, firewall_id):
+    """If proactive resolution picked another firewall, the first real log record wins."""
+    from viewer.azure_resources import FirewallInfo
+    from viewer.cache import CachedSnapshot
+
+    other_fw_id = firewall_id.replace("FW-HUB", "FW-OLD")
+    monkeypatch.setenv("EVENT_HUB_CONNECTION_STRING", SAS_CONN)
+    monkeypatch.setenv("FIREWALL_RESOURCE_ID", other_fw_id)
+    fake_client.script = [{"events": []}]
+    loaded: list[str] = []
+
+    async def _fake_load(fid, **_kw):
+        loaded.append(fid)
+        name = fid.rsplit("/", 1)[-1].lower()
+        fw = FirewallInfo(id=fid, name=name, subscription_id="s", resource_group="rg", location="gwc")
+        return CachedSnapshot(firewall=fw, policy=None, fetched_at=time.time())
+
+    monkeypatch.setattr(app_module, "load_management_data", _fake_load)
+    monkeypatch.setattr(app_module, "load_cached", lambda _fid: None)
+
+    app = FirewallLogApp(policy_context=True)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await wait_until(pilot, lambda: loaded == [other_fw_id])
+        await fake_client.instances[0].on_event(None, FakeEvent(_records(firewall_id, 1)))
+        await wait_until(pilot, lambda: len(loaded) == 2)
+        assert loaded == [other_fw_id, firewall_id]
+        assert app._firewall_id == firewall_id
 
 
 # ── Entra ID path ────────────────────────────────────────────────────────────

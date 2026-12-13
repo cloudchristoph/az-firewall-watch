@@ -64,13 +64,6 @@ class ConnectingDialog(ModalScreen[None]):
             yield LoadingIndicator()
             yield Button("Cancel  (q)", variant="default", id="btn-cancel")
 
-    def show_waiting(self) -> None:
-        """Switch to 'connected, waiting for first event' state — keeps spinner."""
-        title = self.query_one("#title", Static)
-        title.update("✓  Connected — waiting for first event…")
-        title.add_class("success")
-        self.query_one(Button).display = False
-
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.app.exit()
 

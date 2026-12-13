@@ -13,7 +13,7 @@ from typing import Any
 import aiohttp
 import certifi
 
-from .arm import ArmClient, ArmError
+from .arm import ArmClient, ArmError, is_firewall_resource_id
 from .azure_resources import (
     collect_ip_group_ids,
     fetch_diagnostic_settings,
@@ -175,6 +175,101 @@ async def load_management_data(firewall_id: str, *, force: bool = False,
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        if owns_credential and credential is not None:
+            try:
+                await credential.close()
+            except Exception:
+                pass
+
+
+def _extract_resource_graph_ids(resp: dict[str, Any]) -> list[str]:
+    """Pull valid Azure Firewall resource IDs from an ARM Resource Graph response."""
+    data = resp.get("data")
+    candidates: list[str] = []
+    if isinstance(data, list):
+        for row in data:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                candidates.append(row["id"])
+    elif isinstance(data, dict):
+        cols = [c.get("name") for c in (data.get("columns") or []) if isinstance(c, dict)]
+        if "id" in cols:
+            idx = cols.index("id")
+            for row in data.get("rows") or []:
+                if isinstance(row, list) and idx < len(row) and isinstance(row[idx], str):
+                    candidates.append(row[idx])
+    return [fw_id for fw_id in candidates if is_firewall_resource_id(fw_id)]
+
+
+async def discover_firewall_for_hub(
+    namespace: str,
+    hub: str,
+    *,
+    credential: Any | None = None,
+) -> str | None:
+    """Best-effort ARM discovery of the Azure Firewall streaming to *namespace*/*hub*.
+
+    Queries Azure Resource Graph for Azure Firewalls and checks their diagnostic
+    settings in parallel. Lets the viewer load the Firewall / Policy / IP Groups
+    tabs even before the first Event Hub record arrives (e.g. for a stopped or
+    quiet firewall). Returns ``None`` on any ARM error or when no firewall matches.
+    """
+    ns_short = namespace.split(".", 1)[0].strip().lower()
+    hub_lower = hub.strip().lower()
+    if not ns_short or not hub_lower:
+        return None
+
+    owns_credential = credential is None
+    if owns_credential:
+        try:
+            credential = create_credential()
+        except Exception:
+            credential = None
+
+    exact_target = f"{ns_short}/{hub_lower}"
+    ns_only_target = f"{ns_short}/"
+
+    try:
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=arm_ssl_context())) as session:
+            arm = ArmClient(credential, session)
+            try:
+                resp = await arm.post(
+                    "/providers/Microsoft.ResourceGraph/resources",
+                    "2021-03-01",
+                    json_body={
+                        "query": "Resources | where type =~ 'microsoft.network/azurefirewalls' | project id | limit 50",
+                        "options": {"resultFormat": "objectArray"},
+                    },
+                )
+            except ArmError:
+                return None
+
+            fw_ids = _extract_resource_graph_ids(resp)
+            if not fw_ids:
+                return None
+
+            sem = asyncio.Semaphore(5)
+
+            async def _check(fw_id: str) -> tuple[str, int]:
+                async with sem:
+                    try:
+                        diags = await fetch_diagnostic_settings(arm, fw_id)
+                    except ArmError:
+                        return fw_id, 0
+                rank = 0
+                for diag in diags:
+                    target = diag.event_hub.strip().lower()
+                    if target == exact_target:
+                        return fw_id, 2
+                    if target == ns_only_target:
+                        rank = 1
+                return fw_id, rank
+
+            results = await asyncio.gather(*(_check(fid) for fid in fw_ids))
+            exact = next((fid for fid, rank in results if rank == 2), None)
+            if exact is not None:
+                return exact
+            return next((fid for fid, rank in results if rank == 1), None)
     finally:
         if owns_credential and credential is not None:
             try:

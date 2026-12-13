@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Setup wizard**
+  - **Streamlined Event Hub deployment:** discovers firewalls across all subscriptions in one pass (auto-selecting when only one exists), offers a direct connection if the firewall already streams to an Event Hub, and replaces the multi-step naming/auth/context/summary sequence with one configure & review screen plus an optional *Customize names…* modal.
+  - **Faster discovery & filtering:** queries Azure Resource Graph first with a parallel Azure CLI fallback, adds live filter boxes and `Enter` selection to hub and firewall lists, and combines authentication and policy context into one *Connection options* dialog (automatically disabling SAS when `disableLocalAuth` is set).
+  - **Safer deploy defaults:** generates globally unique namespace names (`ehns-fwlogs-<loc>-<hex>`), validates and checks availability before deploying, registers `Microsoft.EventHub` when needed, shows the Basic tier cost estimate and 5-diagnostic-setting limit warning, and makes high-volume `AZFWFlowTrace` / `AZFWFatFlow` logs opt-in.
+  - **Manual entry:** *Enter existing Event Hub (Entra ID)* accepts bare namespace names and sovereign-cloud `.servicebus.*` FQDNs.
 - **Minimum Python version raised to 3.11:** Python 3.10 reached end of life in October 2026; running from source now requires 3.11+ (packaged binaries ship with Python 3.12 and are unaffected).
 
 ### Fixed

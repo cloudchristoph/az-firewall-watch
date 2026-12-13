@@ -171,15 +171,15 @@ def test_run_az_without_cli_raises(monkeypatch):
 async def test_az_async_runs_the_cli_off_the_event_loop(monkeypatch):
     seen: list[tuple] = []
 
-    def _run(cmd, capture_output, text, check):
-        seen.append((tuple(cmd), capture_output, text, check))
+    def _run(cmd, capture_output, text, check, timeout=None):
+        seen.append((tuple(cmd), capture_output, text, check, timeout))
         return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
     monkeypatch.setattr(utils, "find_az", lambda: "/usr/bin/az")
     monkeypatch.setattr(utils.subprocess, "run", _run)
     result = await utils.az_async("account", "show", check=True)
     assert result.stdout == "ok\n"
-    assert seen == [(("/usr/bin/az", "account", "show"), True, True, True)]
+    assert seen == [(("/usr/bin/az", "account", "show"), True, True, True, 180.0)]
 
 
 _AZ_STDERR = (

@@ -106,34 +106,34 @@ def _fw(sku_name: str = "AZFW_VNet", route_server_id: str = "") -> FirewallInfo:
 def test_snat_rows_default_ranges_when_none_configured():
     rows = _snat_rows(FirewallPolicyInfo(id=POLICY_ID, name="p"), _fw())
     assert rows[0] == _row("SNAT ranges", "default", "RFC 1918 and RFC 6598")
-    assert rows[1] == _note("network rules only, application rules always SNAT")
+    assert rows[1] == _note("network rules only; app rules always SNAT")
 
 
 def test_snat_rows_configured_ranges_are_escaped_and_joined():
     pol = FirewallPolicyInfo(id=POLICY_ID, name="p", snat_private_ranges=["IANAPrivateRanges", "100.64.0.0/10"])
     rows = _snat_rows(pol, _fw())
-    assert rows[0] == "[dim]SNAT ranges       [/]  IANAPrivateRanges, 100.64.0.0/10"
+    assert rows[0] == _row("SNAT ranges", "IANAPrivateRanges, 100.64.0.0/10")
 
 
 def test_snat_rows_auto_learn_off_when_disabled():
     pol = FirewallPolicyInfo(id=POLICY_ID, name="p", snat_auto_learn="Disabled")
     rows = _snat_rows(pol, _fw())
-    assert rows[-1] == "[dim]Auto-learn SNAT   [/]  off"
+    assert rows[-1] == _row("Auto-learn SNAT", "off")
     assert len(rows) == 3  # no learned-ranges note when auto-learn is off
 
 
 def test_snat_rows_auto_learn_off_when_absent():
     pol = FirewallPolicyInfo(id=POLICY_ID, name="p", snat_auto_learn="")
     rows = _snat_rows(pol, _fw())
-    assert rows[-1] == "[dim]Auto-learn SNAT   [/]  off"
+    assert rows[-1] == _row("Auto-learn SNAT", "off")
 
 
 def test_snat_rows_auto_learn_on_via_hub_builtin_route_server():
     pol = FirewallPolicyInfo(id=POLICY_ID, name="p", snat_auto_learn="Enabled")
     rows = _snat_rows(pol, _fw(sku_name="AZFW_Hub"))
     assert rows[2] == _row("Auto-learn SNAT", "on", "via the hub's built-in Route Server")
-    assert rows[3] == ("                    [dim]learned ranges are not readable from here: listing them is a "
-                        "POST action, and this tool only reads[/]")
+    assert rows[3] == _note("learned ranges are not readable from here: listing them is a "
+                            "POST action, and this tool only reads")
     assert len(rows) == 4
 
 
@@ -141,8 +141,8 @@ def test_snat_rows_auto_learn_on_via_vnet_route_server():
     pol = FirewallPolicyInfo(id=POLICY_ID, name="p", snat_auto_learn="Enabled")
     rows = _snat_rows(pol, _fw(sku_name="AZFW_VNet", route_server_id=RS_STANDALONE_ID))
     assert rows[2] == _row("Auto-learn SNAT", "on", "via Route Server rs-hub")
-    assert rows[3] == ("                    [dim]learned ranges are not readable from here: listing them is a "
-                        "POST action, and this tool only reads[/]")
+    assert rows[3] == _note("learned ranges are not readable from here: listing them is a "
+                            "POST action, and this tool only reads")
     assert len(rows) == 4
 
 
@@ -150,8 +150,9 @@ def test_snat_rows_auto_learn_on_without_route_server_is_flagged():
     """The misconfiguration this tab exists to name: ranges look complete but nothing is learned."""
     pol = FirewallPolicyInfo(id=POLICY_ID, name="p", snat_auto_learn="Enabled")
     rows = _snat_rows(pol, _fw(sku_name="AZFW_VNet", route_server_id=""))
-    assert rows[2] == ("[dim]Auto-learn SNAT   [/]  [yellow]on, but no Route Server is associated with the "
-                        "firewall: nothing is ever learned[/]")
+    assert rows[2] == _row("Auto-learn SNAT",
+                           "[yellow]on, but no Route Server is associated with the "
+                           "firewall: nothing is ever learned[/]")
     assert len(rows) == 3  # no learned-ranges note in this branch
 
 
@@ -162,7 +163,7 @@ def test_policy_panel_includes_snat_rows():
     pol = FirewallPolicyInfo(id=POLICY_ID, name="fwp-hub-premium-gwc", snat_auto_learn="Enabled",
                              snat_private_ranges=["100.64.0.0/10"])
     out = FirewallView._policy(pol, fw)
-    assert "[dim]SNAT ranges       [/]  100.64.0.0/10" in out
+    assert _row("SNAT ranges", "100.64.0.0/10") in out
     assert _row("Auto-learn SNAT", "on", "via Route Server rs-hub") in out
 
 

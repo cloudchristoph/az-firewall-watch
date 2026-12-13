@@ -131,9 +131,15 @@ class FirewallLogApp(App[None]):
         color: $success;
         margin-bottom: 1;
     }
+    #waiting-banner #waiting-title.stopped {
+        color: $warning;
+    }
     #waiting-banner #waiting-detail {
         color: $text-muted;
         margin-bottom: 1;
+    }
+    #waiting-banner #waiting-detail.compact {
+        margin-bottom: 0;
     }
     #waiting-banner #waiting-spinner {
         height: 1;
@@ -413,26 +419,26 @@ class FirewallLogApp(App[None]):
         try:
             title = self.query_one("#waiting-title", Static)
             detail = self.query_one("#waiting-detail", Static)
+            spinner = self.query_one("#waiting-spinner", LoadingIndicator)
         except NoMatches:
             return
-        title.update("✓  Connected — waiting for first event…")
         ns = display_safe(self._waiting_namespace)
         hub = display_safe(self._waiting_hub)
-        lines = [f"Namespace: {ns}  ·  Hub: {hub}"]
         if self._fw_info is not None and self._fw_info.stopped:
             fw_name = display_safe(self._fw_info.name)
-            lines.append(
-                f"Firewall '{fw_name}' is stopped (deallocated) — no log events will arrive while it is stopped. "
-                "Switch to the Firewall, Policy or IP Groups tabs to inspect its configuration."
-            )
-        elif self._policy_context:
-            lines.append(
-                "First logs from a new diagnostic setting can take 10–15 minutes. "
-                "You can already browse the Firewall, Policy and IP Groups tabs."
-            )
+            title.update(Text(f"●  {fw_name} stopped — don't expect events"))
+            title.add_class("stopped")
+            detail.add_class("compact")
+            spinner.display = False
+            suffix = "  ·  Firewall, Policy & IP Groups tabs ready" if self._policy_context else ""
+            detail.update(Text(f"{ns} / {hub}{suffix}"))
         else:
-            lines.append("First logs from a new diagnostic setting can take 10–15 minutes.")
-        detail.update(Text("\n".join(lines)))
+            title.update("✓  Connected — waiting for first event…")
+            title.remove_class("stopped")
+            detail.remove_class("compact")
+            spinner.display = True
+            suffix = "  ·  Firewall, Policy & IP Groups tabs ready" if self._policy_context else ""
+            detail.update(Text(f"{ns} / {hub}{suffix}"))
 
     # ── workers ────────────────────────────────────────────────────────────────
     @work(exclusive=True)

@@ -8,6 +8,7 @@ from rich.text import Text
 from textual import work
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
+from textual.widget import Widget
 from textual.widgets import (
     Button,
     Checkbox,
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from .app import WizardApp
 
 
+_MIN_BODY_ROWS = 3
 LISTEN_RULE_DEFAULT = "az-firewall-watch-listen"
 SEND_RULE_DEFAULT = "az-firewall-watch-send"
 DIAG_NAME_DEFAULT = "az-firewall-watch-diag"
@@ -85,11 +87,59 @@ def _policy_context_text() -> Text:
         if os.name == "nt" else "file mode 0600 requested on write"
     )
     return _plain(
-        "Reads the firewall, its policy and IP groups via Azure Resource Manager\n"
-        "(read-only, Reader role) for the Firewall / Policy / IP Groups tabs and\n"
+        "Reads the firewall, its policy and IP groups via Azure Resource Manager "
+        "(read-only, Reader role) for the Firewall / Policy / IP Groups tabs and "
         "the evaluation trace. Nothing is written to Azure.\n"
         f"Local cache: {cache_path()} (1 h; {permissions})"
     )
+
+
+def _fit_body(screen: Screen, body: Widget) -> None:
+    """Cap the scrollable *body* at the rows its ``.wiz-box`` can spare.
+
+    The box never grows past its ``max-height``; everything around the body
+    (title, error line, buttons, border, padding) must stay on screen, so the
+    body gets what is left. A fixed ``vh`` share cannot do that: it is too
+    small on a tall terminal (needless scrollbar) and too big on 80x24 once an
+    error line shows (buttons pushed out of the box)."""
+    if not body.outer_size.height:  # not laid out yet, or on a hidden step
+        return
+    box = next(
+        (node for node in body.ancestors if isinstance(node, Widget) and node.has_class("wiz-box")),
+        None,
+    )
+    limit = box.styles.max_height if box is not None else None
+    if box is None or limit is None:
+        return
+    box_rows = int(limit.resolve(screen.size, screen.size))
+    chrome = box.virtual_size.height + box.gutter.height - body.outer_size.height
+    target = max(_MIN_BODY_ROWS, box_rows - chrome)
+    cur = body.styles.max_height
+    if cur is None or not cur.is_cells or int(cur.value) != target:
+        body.styles.max_height = target
+
+
+def _refit(screen: Screen) -> None:
+    for body in screen.query(_FitScroll):
+        _fit_body(screen, body)
+
+
+class _FitScroll(VerticalScroll):
+    """Scrollable body of a ``.wiz-box`` that keeps itself within the box (see
+    :func:`_fit_body`): it refits whenever its own size changes, e.g. when it
+    is first laid out or its step becomes visible."""
+
+    def on_resize(self) -> None:
+        _fit_body(self.screen, self)
+
+
+class _ErrorLabel(Label):
+    """Error line below a :class:`_FitScroll`. Showing or hiding it changes the
+    rows the body may take, so it refits the screen's bodies when it resizes.
+    This runs after the layout that changed it, when the box's size is current."""
+
+    def on_resize(self) -> None:
+        _refit(self.screen)
 
 
 class _WizardScreen(Screen):
@@ -235,7 +285,7 @@ class ConnectOptionsScreen(ModalScreen[tuple[str, bool] | None]):
     def compose(self):
         with Vertical(classes="wiz-box"):
             yield Static("Connection options", classes="wiz-title")
-            with VerticalScroll(id="connect-body"):
+            with _FitScroll(id="connect-body"):
                 yield Static("Authentication", classes="wiz-section")
                 with RadioSet(id="auth-radio"):
                     yield RadioButton(
@@ -256,7 +306,7 @@ class ConnectOptionsScreen(ModalScreen[tuple[str, bool] | None]):
                         id="lbl-sas-disabled",
                     )
                 yield Static(
-                    "Entra ID uses your Azure CLI login, managed identity etc. and needs\n"
+                    "Entra ID uses your Azure CLI login, managed identity etc. and needs "
                     "the 'Azure Event Hubs Data Receiver' role on the namespace or hub.",
                     classes="wiz-info",
                 )
@@ -270,6 +320,9 @@ class ConnectOptionsScreen(ModalScreen[tuple[str, bool] | None]):
             with Horizontal(classes="wiz-buttons"):
                 yield Button("Back", id="btn-back", variant="default")
                 yield Button("Connect →", id="btn-next", variant="primary")
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(_refit, self)
 
     def _choice(self) -> tuple[str, bool]:
         radio = self.query_one("#auth-radio", RadioSet)
@@ -299,16 +352,17 @@ class PolicyContextScreen(ModalScreen[bool | None]):
         )
         with Vertical(classes="wiz-box"):
             yield Static("Policy context", classes="wiz-title")
-            with VerticalScroll(id="context-info"):
+            with _FitScroll(id="context-info"):
                 yield Static(
                     Text(
-                        "Besides reading the Event Hub, the viewer can read the firewall,\n"
-                        "its policy and IP groups via Azure Resource Manager to show the\n"
+                        "Besides reading the Event Hub, the viewer can read the firewall, "
+                        "its policy and IP groups via Azure Resource Manager to show the "
                         "Firewall / Policy / IP Groups tabs and the evaluation trace.\n\n"
                         "This means, in addition to the log stream:\n"
-                        "  • read-only ARM requests (Reader role on firewall, policy, IP groups)\n"
-                        "  • a token from the Azure CLI as fallback (az account get-access-token)\n"
-                        f"  • local cache: {cache_path()} (1 h; {permissions})\n\n"
+                        "  • read-only ARM requests (Reader on firewall, policy, IP groups)\n"
+                        "  • Azure CLI token as fallback (az account get-access-token)\n"
+                        f"  • local cache, 1 h ({permissions}):\n"
+                        f"    {cache_path()}\n\n"
                         "Nothing is written to Azure. Saved to .env as POLICY_CONTEXT=on|off."
                     ),
                     classes="wiz-info",
@@ -319,6 +373,9 @@ class PolicyContextScreen(ModalScreen[bool | None]):
             with Horizontal(classes="wiz-buttons"):
                 yield Button("Back", id="btn-back", variant="default")
                 yield Button("Next →", id="btn-next", variant="primary")
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(_refit, self)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-back":
@@ -448,11 +505,10 @@ class EnterExistingHubScreen(_WizardScreen):
         with Vertical(classes="wiz-box"):
             yield Static("Enter Existing Event Hub", classes="wiz-title")
             yield Static(
-                "Uses Entra ID — no secrets stored.\n"
-                "Authentication via existing Azure CLI login,\n"
-                "managed identity, environment credentials, etc.\n\n"
-                "Prerequisite: Your identity must have the\n"
-                "'Azure Event Hubs Data Receiver' role on the namespace or hub.",
+                "Uses Entra ID — no secrets stored. Authentication via existing Azure CLI "
+                "login, managed identity, environment credentials, etc.\n\n"
+                "Prerequisite: Your identity must have the 'Azure Event Hubs Data Receiver' "
+                "role on the namespace or hub.",
                 classes="wiz-info",
             )
             yield Input(
@@ -700,17 +756,20 @@ class CustomizeNamesScreen(ModalScreen[dict[str, str] | None]):
     def compose(self):
         with Vertical(classes="wiz-box"):
             yield Static("Customize names", classes="wiz-title")
-            with VerticalScroll(id="naming-fields"):
+            with _FitScroll(id="naming-fields"):
                 for key, input_id, label in self._visible_fields():
                     yield Label(label)
                     yield Input(value=self._values.get(key, ""), id=input_id)
-            yield Label("", id="lbl-naming-error", classes="wiz-error")
+            yield _ErrorLabel("", id="lbl-naming-error", classes="wiz-error")
             with Horizontal(classes="wiz-buttons"):
                 yield Button("Cancel", id="btn-cancel", variant="default")
                 yield Button("Apply", id="btn-apply", variant="primary")
 
     def on_mount(self) -> None:
         self.query_one("#lbl-naming-error", Label).display = False
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(_refit, self)
 
     def _apply(self) -> None:
         err = self.query_one("#lbl-naming-error", Label)
@@ -807,7 +866,7 @@ class DeployNewScreen(_WizardScreen):
                         yield Button("Connect to existing", id="btn-connect-existing", variant="success")
 
                 with Vertical(id="step-configure"):
-                    with VerticalScroll(id="configure-body"):
+                    with _FitScroll(id="configure-body"):
                         yield Static("", id="summary-text")
                         yield Label("", id="lbl-diag-limit-warn", classes="wiz-warn")
                         yield Label("", id="lbl-diag-update-note", classes="wiz-info")
@@ -828,7 +887,7 @@ class DeployNewScreen(_WizardScreen):
                             value=False,
                             id="chk-deploy-flow-logs",
                         )
-                    yield Label("", id="lbl-configure-error", classes="wiz-error")
+                    yield _ErrorLabel("", id="lbl-configure-error", classes="wiz-error")
                     with Horizontal(classes="wiz-buttons"):
                         yield Button("Back", id="btn-back-configure", variant="default")
                         yield Button("Customize names…", id="btn-customize-names", variant="default")
@@ -864,6 +923,9 @@ class DeployNewScreen(_WizardScreen):
             self.query_one(widget_id).display = False
         self._run_loading()
 
+    def on_resize(self) -> None:
+        self.call_after_refresh(_refit, self)
+
     # ── step-loading ────────────────────────────────────────────────────────
 
     @work(exclusive=True)
@@ -880,7 +942,7 @@ class DeployNewScreen(_WizardScreen):
             fws = await scan_all_firewalls(subs, log.write)
             if not fws:
                 self._deploy_error(
-                    "No Azure Firewalls found in your accessible subscriptions.\n"
+                    "No Azure Firewalls found in your accessible subscriptions. "
                     "Deployment requires an existing firewall to determine the region."
                 )
                 return
@@ -995,14 +1057,14 @@ class DeployNewScreen(_WizardScreen):
         if len(streams) == 1:
             s = streams[0]
             text = (
-                f"Firewall {fw_name} already streams its logs to Event Hub\n"
+                f"Firewall {fw_name} already streams its logs to Event Hub "
                 f"{s.namespace}/{s.event_hub} (diagnostic setting '{s.setting_name}').\n\n"
                 "Connect the viewer to it instead of deploying a new one?"
             )
             lv.display = False
         else:
             text = (
-                f"Firewall {fw_name} already streams its logs to {len(streams)} Event Hubs.\n"
+                f"Firewall {fw_name} already streams its logs to {len(streams)} Event Hubs. "
                 "Pick one to connect to, or deploy a new one anyway:"
             )
             await lv.extend(

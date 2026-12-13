@@ -31,7 +31,7 @@ VIEWER_CATEGORIES = [
     "AZFWNetworkRule", "AZFWApplicationRule", "AZFWNatRule", "AZFWThreatIntel", "AZFWIdpsSignature",
     "AZFWDnsQuery", "AZFWFqdnResolveFailure", "AZFWFlowTrace", "AZFWFatFlow",
 ]
-_LABEL_WIDTH = 18
+_LABEL_WIDTH = 16
 
 # additionalProperties is a free-form bag; these are the keys Azure documents
 # (or that the lab has shown), each of which deserves a row of its own instead
@@ -51,7 +51,7 @@ def _v(value: str) -> str:
     return escape_markup(value) if value else "-"
 
 
-_STATE_WIDTH = 12   # "autoscaling" is the longest state word a row starts with
+_STATE_WIDTH = 11   # "autoscaling" is the longest state word a row starts with
 
 
 def _dns_rows(policy: FirewallPolicyInfo) -> list[str]:
@@ -72,6 +72,15 @@ def _dns_rows(policy: FirewallPolicyInfo) -> list[str]:
     return [_row("DNS proxy", f"off ({where})", note)]
 
 
+def _zone_summary(zones: list[str]) -> str:
+    """Compact zone description for the Firewall header and Instance block."""
+    if len(zones) >= 2:
+        return f"zone-redundant ({', '.join(zones)})"
+    if len(zones) == 1:
+        return f"zone {zones[0]}"
+    return "regional"
+
+
 def _row(label: str, value: str, detail: str = "") -> str:
     """One line of a block: dim label, value, and an optional dim detail.
 
@@ -81,18 +90,18 @@ def _row(label: str, value: str, detail: str = "") -> str:
     longer than that keeps the line to itself and the detail moves to a note
     line under it, so the block reads as two columns either way.
     """
-    line = f"[dim]{label.ljust(_LABEL_WIDTH)}[/]  {value}"
+    line = f"[dim]{label.ljust(_LABEL_WIDTH)}  [/]{value}"
     if not detail:
         return line
     width = Content.from_markup(value).cell_length   # the Static parses it the same way
     if width <= _STATE_WIDTH:
-        return f"{line}{' ' * (_STATE_WIDTH - width + 2)}[dim]{detail}[/]"
+        return f"{line}[dim]{' ' * (_STATE_WIDTH - width + 2)}{detail}[/]"
     return f"{line}\n{_note(detail)}"
 
 
 def _note(text: str) -> str:
     """A continuation line under a row: indented to the value column, dimmed."""
-    return f"{' ' * (_LABEL_WIDTH + 2)}[dim]{text}[/]"
+    return f"[dim]{' ' * (_LABEL_WIDTH + 2)}{text}[/]"
 
 
 def _short(resource_id: str) -> str:
@@ -117,7 +126,7 @@ def _scaling_rows(fw: FirewallInfo) -> list[str]:
         return [_row("Scaling", "none", "the Basic SKU does not scale")]
     lo, hi = fw.autoscale_min, fw.autoscale_max
     if lo == 0 and hi == 0:
-        return [_row("Scaling", "autoscaling", "service default, up to 20 capacity units")]
+        return [_row("Scaling", "autoscaling", "default, up to 20 capacity units")]
     if lo > 0 and hi > 0 and lo > hi:
         return [_row("Scaling", f"[yellow]min {lo} above max {hi}: configuration not understood[/]")]
     if lo > 0 and hi > 0 and lo == hi:
@@ -387,7 +396,7 @@ def _explicit_proxy_rows(policy: FirewallPolicyInfo) -> list[str]:
     else:
         rows.append(_row("PAC file", "off"))
 
-    rows.append(_note("logged as IsExplicitProxyRequest; rules still apply"))
+    rows.append(_note("IsExplicitProxyRequest; rules still apply"))
     return rows
 
 
@@ -404,7 +413,7 @@ def _snat_rows(policy: FirewallPolicyInfo, fw: FirewallInfo) -> list[str]:
     rows = [
         _row("SNAT ranges", escape_markup(", ".join(policy.snat_private_ranges))) if policy.snat_private_ranges
         else _row("SNAT ranges", "default", "RFC 1918 and RFC 6598"),
-        _note("network rules only, application rules always SNAT"),
+        _note("network rules only; app rules always SNAT"),
     ]
     if policy.snat_auto_learn != "Enabled":
         rows.append(_row("Auto-learn SNAT", "off"))
@@ -531,7 +540,8 @@ class FirewallView(Vertical):
             grid.display = False
             return
         tier = policy.sku_tier if policy and policy.sku_tier else firewall.sku_tier
-        title.update(f"{escape_markup(firewall.name)}   [dim]{escape_markup(' · '.join(filter(None, [tier, firewall.sku_name, firewall.location])))}[/]")
+        header_parts = [tier, firewall.sku_name, _zone_summary(firewall.zones), firewall.location]
+        title.update(f"{escape_markup(firewall.name)}   [dim]{escape_markup(' · '.join(filter(None, header_parts)))}[/]")
         grid.display = True
         self.query_one("#fw-instance", Static).update(
             "\n".join(self._instance(firewall, maintenance or [], maintenance_readable)))
@@ -542,24 +552,20 @@ class FirewallView(Vertical):
     # ── Instance ────────────────────────────────────────────────────────────
     @staticmethod
     def _instance(fw: FirewallInfo, maintenance: list[MaintenanceWindow], maintenance_readable: bool = True) -> list[str]:
-        state = fw.provisioning_state or "-"
-        if state not in ("Succeeded", "-"):
-            state = f"[red]{escape_markup(state)}[/]"
+        prov = fw.provisioning_state
+        sku = " · ".join(filter(None, [fw.sku_tier, fw.sku_name]))
         tags = ", ".join(f"{escape_markup(k)}={escape_markup(v)}" for k, v in sorted(fw.tags.items()))
         return [
-            _row("SKU", _v(" · ".join(filter(None, [fw.sku_tier, fw.sku_name])))),
-            _row("Zones", _v(", ".join(fw.zones)) if fw.zones else "none (regional)"),
-            _row("Provisioning", state),
-            *([_row("State", "[yellow]stopped[/]",
-                    "deallocated: no IP configurations remain, which is how Azure deallocates a "
-                    "firewall; expect no traffic and no new log rows")] if fw.stopped else []),
+            _row("SKU", _v(sku)),
+            _row("Zones", _zone_summary(fw.zones)),
+            *([_row("Provisioning", f"[red]{escape_markup(prov)}[/]")] if prov and prov != "Succeeded" else []),
+            *([_row("State", "[yellow]stopped[/]", "deallocated — no traffic or logs")] if fw.stopped else []),
             *_scaling_rows(fw),
             *_maintenance_rows(fw, maintenance, maintenance_readable),
             *_additional_property_rows(fw),
             _row("Resource group", _v(fw.resource_group)),
             _row("Subscription", _v(fw.subscription_id)),
-            _row("Location", _v(fw.location)),
-            _row("Tags", tags or "-"),
+            *([_row("Tags", tags)] if tags else []),
         ]
 
     # ── Networking ──────────────────────────────────────────────────────────

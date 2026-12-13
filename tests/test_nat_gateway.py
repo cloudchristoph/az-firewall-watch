@@ -379,7 +379,7 @@ def _vnet_fw(*, data_public: bool, forced_tunneling: bool, subnet_ids=("/sn1",))
 def test_nat_gateway_rows_no_subnet_ids_treated_as_no_gateway():
     rows = _nat_gateway_rows(VNET_FW_NO_SUBNET_IDS, [], [])
     assert rows[0] == _row("NAT gateway", "none")
-    assert all(r.startswith(" ") for r in rows[1:])   # the qualifier as notes, no second row
+    assert all(r.startswith("[dim] ") for r in rows[1:])   # the qualifier as notes, no second row
 
 
 def test_nat_gateway_rows_no_gateway_with_a_public_data_plane_qualifies_the_egress():

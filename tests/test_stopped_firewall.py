@@ -44,9 +44,13 @@ def test_hub_firewalls_and_unfinished_provisioning_are_never_called_stopped():
 
 def test_the_instance_block_names_the_state_only_when_stopped():
     stopped = "\n".join(FirewallView._instance(_fw(), []))
-    assert "stopped" in stopped and "deallocated" in stopped and "no new log rows" in stopped
+    assert "stopped" in stopped and "deallocated" in stopped and "no traffic or logs" in stopped
+    assert "Provisioning" not in stopped  # Succeeded is omitted as noise
     running = "\n".join(FirewallView._instance(_fw(ip_configs=[_IPC]), []))
     assert "stopped" not in running and "deallocated" not in running
+    assert "Provisioning" not in running
+    failed = "\n".join(FirewallView._instance(_fw(ip_configs=[_IPC], provisioning_state="Failed"), []))
+    assert "Provisioning" in failed and "Failed" in failed
 
 
 def test_the_nat_gateway_row_does_not_blame_the_routes_for_a_stopped_firewall():

@@ -114,7 +114,7 @@ def _policy(**kw) -> FirewallPolicyInfo:
 
 def test_proxy_off():
     assert _explicit_proxy_rows(_policy(explicit_proxy=False)) == [
-        "[dim]Explicit proxy    [/]  off",
+        _row("Explicit proxy", "off"),
     ]
 
 
@@ -123,7 +123,7 @@ def test_proxy_on_both_ports():
         explicit_proxy=True, explicit_proxy_http_port=8080, explicit_proxy_https_port=8443,
     ))
     assert rows[0] == _row("Explicit proxy", "on", "HTTP port 8080 · HTTPS port 8443")
-    assert rows[1] == "[dim]PAC file          [/]  off"
+    assert rows[1] == _row("PAC file", "off")
     assert "IsExplicitProxyRequest" in rows[2]
 
 
@@ -165,12 +165,12 @@ def test_pac_enabled_port_but_no_file():
 
 def test_pac_disabled():
     rows = _explicit_proxy_rows(_policy(explicit_proxy=True))
-    assert rows[1] == "[dim]PAC file          [/]  off"
+    assert rows[1] == _row("PAC file", "off")
 
 
 def test_proxy_on_ends_with_note():
     rows = _explicit_proxy_rows(_policy(explicit_proxy=True))
-    assert rows[-1] == _note("logged as IsExplicitProxyRequest; rules still apply")
+    assert rows[-1] == _note("IsExplicitProxyRequest; rules still apply")
 
 
 def test_proxy_off_has_no_note():

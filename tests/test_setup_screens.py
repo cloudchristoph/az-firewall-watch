@@ -971,17 +971,20 @@ class TestDeployNew:
             sw = lambda: app.screen.query_one(ContentSwitcher).current  # noqa: E731
             await wait_until(pilot, lambda: sw() == "step-subscription")
             app.screen.query_one("#sub-list", ListView).index = 0
+            # ListView.clear() removes the old items asynchronously, so the list
+            # can hold the stale item next to the new one for a moment: wait for
+            # the settled state instead of counting right after it is shown.
+            fw_list = lambda: app.screen.query_one("#fw-list", ListView)  # noqa: E731
             await pilot.click("#btn-next-sub")
-            await wait_until(pilot, lambda: app.screen.query_one("#fw-list", ListView).display)
-            assert len(app.screen.query_one("#fw-list", ListView).children) == 1
+            await wait_until(pilot, lambda: fw_list().display and len(fw_list().children) == 1)
             await pilot.click("#btn-back-fw")
             await pilot.pause()
             fake_ops["firewalls"] = [fw2]
             app.screen.query_one("#sub-list", ListView).index = 1
             await pilot.click("#btn-next-sub")
-            await wait_until(pilot, lambda: app.screen.query_one("#fw-list", ListView).display)
-            assert len(app.screen.query_one("#fw-list", ListView).children) == 1
-            app.screen.query_one("#fw-list", ListView).index = 0
+            await wait_until(pilot, lambda: fw_list().display and len(fw_list().children) == 1)
+            assert "fw-two" in str(fw_list().children[0].query_one(Static).render())
+            fw_list().index = 0
             await pilot.click("#btn-next-fw")
             await wait_until(pilot, lambda: sw() == "step-naming")
             assert app.screen._selected_fw["name"] == "fw-two"

@@ -27,17 +27,6 @@ cask "az-firewall-watch" do
 
   binary "az-firewall-watch"
 
-  postflight_steps do
-    # The binary is not notarized (no Apple Developer account). Homebrew sets
-    # the quarantine attribute on casks, so remove it after install.
-    on_macos do
-      run "/usr/bin/xattr",
-          args:         ["-dr", "com.apple.quarantine", "az-firewall-watch"],
-          chdir:        ".",
-          must_succeed: false
-    end
-  end
-
   # The config holds .env, which can carry a SAS key: delete it rather than
   # moving it to the trash. The cache only holds ARM responses.
   zap delete: [

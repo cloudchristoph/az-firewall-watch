@@ -66,9 +66,69 @@ jobs:
       - name: Install dependencies
         run: pip install --require-hashes -r requirements-build.lock.txt
 
+      # macOS code signing (Developer ID Application) and Apple notarization.
+      # Off until configured: set the repository variable APPLE_SIGNING_ENABLED=true
+      # and the secrets APPLE_CERTIFICATE_BASE64, APPLE_CERTIFICATE_PASSWORD,
+      # APPLE_NOTARY_KEY_BASE64, APPLE_NOTARY_KEY_ID, and (for Team keys)
+      # APPLE_NOTARY_ISSUER_ID. Runs on tags and dryrun/** branches so signing
+      # can be verified before cutting a release.
+      - name: Import Apple signing certificate
+        id: apple-cert
+        if: runner.os == 'macOS' && vars.APPLE_SIGNING_ENABLED == 'true'
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cert_path="${RUNNER_TEMP}/developer-id.p12"
+          keychain_path="${RUNNER_TEMP}/signing.keychain-db"
+          keychain_password="$(openssl rand -base64 32)"
+          trap 'rm -f "$cert_path"' EXIT
+
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$cert_path"
+
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+
+          security import "$cert_path" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$keychain_path"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" \
+            "$keychain_path"
+
+          existing_keychains=()
+          while IFS= read -r line; do
+            kc=$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')
+            [ -n "$kc" ] && existing_keychains+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain_path" "${existing_keychains[@]}"
+
+          identity=$(security find-identity -v -p codesigning "$keychain_path" \
+            | awk -F'"' '/Developer ID Application:/ { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::No 'Developer ID Application' identity found in the imported certificate."
+            exit 1
+          fi
+          echo "identity=${identity}" >> "$GITHUB_OUTPUT"
+          echo "keychain=${keychain_path}" >> "$GITHUB_OUTPUT"
+
       - name: Build binary (Linux / macOS)
         if: runner.os != 'Windows'
+        env:
+          SIGNING_IDENTITY: ${{ steps.apple-cert.outputs.identity }}
         run: |
+          sign_args=()
+          if [ -n "${SIGNING_IDENTITY:-}" ]; then
+            sign_args=(
+              --codesign-identity "$SIGNING_IDENTITY"
+              --osx-entitlements-file packaging/macos/entitlements.plist
+            )
+          fi
           pyinstaller \
             --onefile \
             --name az-firewall-watch \
@@ -78,7 +138,58 @@ jobs:
             --hidden-import azure.eventhub._transport._pyamqp_transport \
             --add-data "fw_parser.py:." \
             --add-data "version.txt:." \
+            "${sign_args[@]}" \
             main.py
+
+      - name: Verify signature and notarize macOS binary
+        if: runner.os == 'macOS' && vars.APPLE_SIGNING_ENABLED == 'true'
+        env:
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          codesign --verify --strict --verbose=2 dist/az-firewall-watch
+          codesign --display --verbose=2 dist/az-firewall-watch
+
+          key_path="${RUNNER_TEMP}/AuthKey.p8"
+          zip_path="${RUNNER_TEMP}/az-firewall-watch-notarize.zip"
+          trap 'rm -f "$key_path" "$zip_path"' EXIT
+
+          printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$key_path"
+          chmod 600 "$key_path"
+
+          ditto -c -k --keepParent dist/az-firewall-watch "$zip_path"
+
+          issuer_args=()
+          if [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+            issuer_args=(--issuer "$APPLE_NOTARY_ISSUER_ID")
+          fi
+
+          result=$(xcrun notarytool submit "$zip_path" \
+            --key "$key_path" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            "${issuer_args[@]}" \
+            --wait \
+            --output-format json)
+          echo "$result"
+
+          status=$(printf '%s' "$result" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))')
+          submission_id=$(printf '%s' "$result" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))')
+          if [ "$status" != "Accepted" ]; then
+            echo "::error::Apple notarization failed with status '${status}' (submission ${submission_id})"
+            if [ -n "$submission_id" ]; then
+              xcrun notarytool log "$submission_id" \
+                --key "$key_path" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                "${issuer_args[@]}" || true
+            fi
+            exit 1
+          fi
+
+      - name: Clean up Apple signing keychain
+        if: always() && runner.os == 'macOS' && steps.apple-cert.outputs.keychain != ''
+        run: security delete-keychain "${{ steps.apple-cert.outputs.keychain }}" || true
 
       - name: Build binary (Windows)
         if: runner.os == 'Windows'

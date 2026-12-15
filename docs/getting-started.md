@@ -44,8 +44,8 @@ brew install --cask cloudchristoph/tap/az-firewall-watch
 az-firewall-watch
 ```
 
-The cask installs the same binary as the release download and removes the
-Gatekeeper quarantine flag for you. Update with
+The cask installs the same binary as the release download (signed and notarized on
+macOS). Update with
 `brew upgrade --cask az-firewall-watch`; the update notice in the app shows that
 command too.
 
@@ -102,10 +102,7 @@ Windows 10 default it opens in conhost.
 # 1. Extract (preserves execute permission)
 tar -xzf az-firewall-watch-macos.tar.gz
 
-# 2. Remove the Gatekeeper quarantine flag (required for unsigned binaries)
-xattr -d com.apple.quarantine az-firewall-watch
-
-# 3. Run (the setup wizard launches automatically on first start)
+# 2. Run (the setup wizard launches automatically on first start)
 ./az-firewall-watch
 ```
 

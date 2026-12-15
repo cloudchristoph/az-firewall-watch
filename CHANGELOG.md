@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Signed and notarized macOS releases:** the macOS binary (`az-firewall-watch-macos.tar.gz` and the Homebrew cask) is now signed with an Apple Developer ID Application certificate (Hardened Runtime + timestamp) and notarized by Apple, removing the need for `xattr -d com.apple.quarantine` and the cask's postflight quarantine workaround.
 - **Python 3.14 support:** tested in CI; running from source on Python < 3.11 now exits with a clear version message from `start.sh`, `start.bat` and `main.py` instead of an `ImportError`.
 
 ### Changed

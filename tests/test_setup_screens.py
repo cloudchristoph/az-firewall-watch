@@ -1830,8 +1830,10 @@ async def test_customize_names_error_line_keeps_buttons_visible_on_110x34(env_fi
         await _open_deploy(app, pilot, "step-configure")
         await pilot.click("#btn-customize-names")
         await wait_until(pilot, lambda: isinstance(app.screen, CustomizeNamesScreen))
+        await _settle(pilot)
         app.screen.query_one("#inp-diag-name", Input).value = ""
         await pilot.click("#btn-apply")
+        await wait_until(pilot, lambda: app.screen.query_one("#lbl-naming-error", Label).display)
         await _settle(pilot)
         assert _fully_visible(app, app.screen.query_one("#lbl-naming-error", Label))
         _assert_buttons_visible(app, ["#btn-cancel", "#btn-apply"], "customize-error")

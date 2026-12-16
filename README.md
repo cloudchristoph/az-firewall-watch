@@ -100,7 +100,6 @@ and run it:
 ```bash
 # macOS (Apple Silicon)
 tar -xzf az-firewall-watch-macos.tar.gz
-xattr -d com.apple.quarantine az-firewall-watch
 ./az-firewall-watch
 ```
 
@@ -124,13 +123,15 @@ cd az-firewall-watch
 ./start.sh          # Windows: start.bat
 ```
 
-Platform notes (Gatekeeper, SmartScreen) and the full wizard walkthrough are in
-[Getting started](docs/getting-started.md). The Windows binary's
-[code signing policy](docs/code-signing.md) names who signs it and what it sends.
+Platform notes (SmartScreen, security policies) and the full wizard walkthrough are in
+[Getting started](docs/getting-started.md). The
+[code signing policy](docs/code-signing.md) names who signs the releases and what the app sends.
 
-Code signing for Windows: free code signing provided by [SignPath.io](https://signpath.io),
-certificate by [SignPath Foundation](https://signpath.org). Signing starts with the first
-release after the project is approved; until then the `.exe` is unsigned.
+Code signing: the macOS binary is signed with an Apple Developer ID certificate and
+notarized by Apple. For Windows, free code signing is provided by
+[SignPath.io](https://signpath.io), certificate by
+[SignPath Foundation](https://signpath.org) — signing starts with the first release after
+the project is approved; until then the `.exe` is unsigned.
 
 ## 📚 Documentation
 

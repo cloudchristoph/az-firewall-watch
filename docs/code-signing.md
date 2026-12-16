@@ -1,5 +1,7 @@
 # Code signing policy
 
+## Windows
+
 The Windows binary of Azure Firewall Watch will be signed with a certificate issued to
 the SignPath Foundation, which provides free code signing for open source projects.
 Signing starts with the first release after the project is approved; until then the
@@ -8,12 +10,26 @@ binary is unsigned (see [Blocked by your organisation's security policy?](gettin
 > Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 > [SignPath Foundation](https://signpath.org).
 
+## macOS
+
+The macOS binary (`az-firewall-watch` inside `az-firewall-watch-macos.tar.gz`) is signed
+with an Apple Developer ID Application certificate (with Hardened Runtime and a secure
+timestamp) and notarized by Apple during the `Release binaries` workflow. Gatekeeper
+verifies the notarization ticket online on first launch, so no quarantine workaround is
+needed.
+
 ## What is signed
 
-Only `az-firewall-watch.exe` from a GitHub release. The binary is built from this
-repository by the `Release binaries` workflow on GitHub-hosted runners, and nothing else
-is signed. winget installs exactly this file. The macOS and Linux archives, which the
-Homebrew cask installs, are not signed. Every release also carries
+- `az-firewall-watch.exe` from a GitHub release (Windows, via SignPath Foundation once
+  approved; winget installs this file).
+- `az-firewall-watch` inside `az-firewall-watch-macos.tar.gz` (macOS Apple Silicon,
+  signed with Developer ID and notarized by Apple; the Homebrew cask installs this file
+  on macOS).
+- The Linux archives (`az-firewall-watch-linux.tar.gz` and
+  `az-firewall-watch-linux-arm64.tar.gz`) are not signed.
+
+Every binary is built from this repository by the `Release binaries` workflow on
+GitHub-hosted runners. Every release also carries
 [build provenance attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations)
 for all binaries, so you can check that a file was built by this repository's workflow:
 
